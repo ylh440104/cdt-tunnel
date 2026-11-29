@@ -49,6 +49,7 @@ jobs:
           GOARCH: arm64
           CGO_ENABLED: '0'
         run: |
+          go mod tidy
           go mod download all
           MC=$(go env GOMODCACHE)
           chmod -R u+w "$MC/gvisor.dev" || true
