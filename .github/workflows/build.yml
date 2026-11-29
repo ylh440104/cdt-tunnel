@@ -51,7 +51,8 @@ jobs:
         run: |
           go mod download all
           MC=$(go env GOMODCACHE)
-          find "$MC/gvisor.dev" -path '*tcpip/stack/bridge_test.go' -print -delete 2>/dev/null || true
+          chmod -R u+w "$MC/gvisor.dev" || true
+          find "$MC/gvisor.dev" -path '*tcpip/stack/bridge_test.go' -print -exec rm -f {} \; || true
           ls "$MC"/gvisor.dev/*/pkg/tcpip/stack/ | grep -c bridge_test || echo "patched"
           go vet ./...
           go build -trimpath -ldflags '-s -w' -o cdt-tun ./cmd/cdt-tun
