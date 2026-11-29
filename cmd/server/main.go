@@ -1,0 +1,211 @@
+package main
+
+import (
+	"crypto/tls"
+	"flag"
+	"io"
+	"log"
+	"net"
+	"net/http"
+	"os"
+	"strings"
+	"time"
+
+	"cdt"
+)
+
+type connListener struct {
+	ch   chan net.Conn
+	addr net.Addr
+}
+
+func (l *connListener) Accept() (net.Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, io.EOF
+	}
+	return c, nil
+}
+
+func (l *connListener) Close() error   { return nil }
+func (l *connListener) Addr() net.Addr { return l.addr }
+
+func main() {
+	listen := flag.String("listen", ":8443", "")
+	cert := flag.String("cert", "", "")
+	key := flag.String("key", "", "")
+	secret := flag.String("secret", "", "")
+	mask := flag.String("mask", "/api/v1/ws", "")
+	flv := flag.String("flv", "/live/stream.flv", "")
+	camo := flag.String("camo", "", "")
+	fallback := flag.String("fallback", "", "")
+	padMin := flag.Int("pad-min", 0, "")
+	padMax := flag.Int("pad-max", 0, "")
+	jitter := flag.Int("jitter", 0, "")
+	profile := flag.String("profile", "video", "")
+	rate := flag.Int("rate", 0, "")
+	plain := flag.Bool("plain", false, "")
+	relay := flag.String("relay", "", "")
+	relaySecret := flag.String("relay-secret", "", "")
+	peer := flag.String("peer", "", "")
+	flag.Parse()
+
+	if *cert == "" || *key == "" || *secret == "" {
+		if !*plain || *secret == "" {
+			log.Println("cdt: -cert -key -secret are required")
+			os.Exit(2)
+		}
+	}
+
+	crt, err := tls.LoadX509KeyPair(*cert, *key)
+	if err != nil && !*plain {
+		log.Fatal(err)
+	}
+	tcfg := &tls.Config{
+		Certificates: []tls.Certificate{crt},
+		MinVersion:   tls.VersionTLS12,
+		NextProtos:   []string{"http/1.1"},
+	}
+	sec := []byte(*secret)
+	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate}
+	page := cdt.NewCamo(*camo)
+
+	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == *flv && cdt.CheckToken(sec, r.URL.Query().Get("token")) {
+			hj, ok := w.(http.Hijacker)
+			if !ok {
+				return
+			}
+			raw, brw, err := hj.Hijack()
+			if err != nil {
+				return
+			}
+			raw.SetDeadline(time.Time{})
+			conn, err := cdt.AcceptFLV(raw, brw.Reader, r.URL.Path)
+			if err != nil {
+				raw.Close()
+				return
+			}
+			s := cdt.NewSession(conn, sh)
+			go keepalive(s)
+			cdt.Relay(s)
+			return
+		}
+		up := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
+		if r.URL.Path == *mask && up && cdt.CheckToken(sec, r.Header.Get("Sec-WebSocket-Protocol")) {
+			ws, err := cdt.AcceptWS(w, r)
+			if err != nil {
+				return
+			}
+			s := cdt.NewSession(cdt.NewWSStream(ws), sh)
+			go keepalive(s)
+			cdt.Relay(s)
+			return
+		}
+		page.ServeHTTP(w, r)
+	})
+
+	if *peer != "" {
+		cdt.PeerAddr = *peer
+		cdt.PeerSecret = []byte(*relaySecret)
+	}
+	if *relay != "" {
+		ln2, err := net.Listen("tcp", *relay)
+		if err != nil {
+			log.Fatal(err)
+		}
+		go cdt.ServeRelay(ln2, []byte(*relaySecret))
+		log.Printf("cdt: relay listening on %s", *relay)
+	}
+	srv := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	ln, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
+	go srv.Serve(cl)
+
+	log.Printf("cdt: dual-face listening on %s mask=%s fallback=%s", *listen, *mask, *fallback)
+	if *plain {
+		log.Printf("cdt: plain mode, terminate TLS at the front proxy")
+		log.Fatal(srv.Serve(ln))
+	}
+	for {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go route(c, cl.ch, tcfg, sec, *fallback)
+	}
+}
+
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string) {
+	c.SetReadDeadline(time.Now().Add(15 * time.Second))
+	head, err := cdt.ReadHello(c)
+	if err != nil {
+		passthrough(c, head, "", fb)
+		return
+	}
+	sni, sid, _, perr := cdt.ParseClientHello(head)
+	if perr != nil || !cdt.CheckSID(sec, sni, sid) {
+		passthrough(c, head, sni, fb)
+		return
+	}
+	c.SetReadDeadline(time.Time{})
+	tc := tls.Server(&cdt.PrefixConn{Conn: c, Pre: head}, tcfg)
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := tc.Handshake(); err != nil {
+		c.Close()
+		return
+	}
+	c.SetDeadline(time.Time{})
+	select {
+	case ch <- tc:
+	default:
+		c.Close()
+	}
+}
+
+func passthrough(c net.Conn, head []byte, sni, fb string) {
+	c.SetReadDeadline(time.Time{})
+	target := fb
+	if target == "" {
+		if sni == "" {
+			c.Close()
+			return
+		}
+		target = sni + ":443"
+	}
+	u, err := net.DialTimeout("tcp", target, 8*time.Second)
+	if err != nil {
+		c.Close()
+		return
+	}
+	if len(head) > 0 {
+		if _, err := u.Write(head); err != nil {
+			c.Close()
+			u.Close()
+			return
+		}
+	}
+	cdt.Bridge(c, u)
+}
+
+func keepalive(s *cdt.Session) {
+	t := time.NewTicker(time.Duration(25+time.Now().UnixNano()%20) * time.Second)
+	defer t.Stop()
+	for {
+		select {
+		case <-s.Closed():
+			return
+		case <-t.C:
+			if s.Ping() != nil {
+				return
+			}
+		}
+	}
+}

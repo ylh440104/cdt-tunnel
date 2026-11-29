@@ -1,0 +1,162 @@
+package main
+
+import (
+	"errors"
+	"sync"
+	"time"
+
+	"cdt"
+)
+
+type health struct {
+	lat  time.Duration
+	dead time.Time
+	fail int
+}
+
+type slot struct {
+	mu sync.Mutex
+	s  *cdt.Session
+}
+
+type tunnel struct {
+	cfg    config
+	mu     sync.Mutex
+	pool   []*slot
+	rr     uint
+	sniIdx int
+	up     *tunnel
+	hp     map[string]*health
+}
+
+func newTunnel(cfg config) *tunnel {
+	return &tunnel{cfg: cfg, hp: make(map[string]*health)}
+}
+
+func (t *tunnel) pickSNI() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	s := t.cfg.sniPool[t.sniIdx%len(t.cfg.sniPool)]
+	t.sniIdx++
+	return s
+}
+
+func pickEndpoint(eps []string, hp map[string]*health, now time.Time) string {
+	if len(eps) == 0 {
+		return ""
+	}
+	best := ""
+	var bestLat time.Duration
+	for _, ep := range eps {
+		h := hp[ep]
+		if h == nil || h.dead.After(now) {
+			continue
+		}
+		if best == "" || h.lat < bestLat {
+			best, bestLat = ep, h.lat
+		}
+	}
+	if best != "" {
+		return best
+	}
+	for _, ep := range eps {
+		if h := hp[ep]; h == nil || !h.dead.After(now) {
+			return ep
+		}
+	}
+	return eps[int(now.UnixNano())%len(eps)]
+}
+
+func backoff(fail int) time.Duration {
+	if fail < 1 {
+		fail = 1
+	}
+	if fail > 6 {
+		fail = 6
+	}
+	return time.Duration(1<<fail) * 15 * time.Second
+}
+
+func (t *tunnel) pickEndpoint() string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return pickEndpoint(t.cfg.eps, t.hp, time.Now())
+}
+
+func (t *tunnel) markFail(ep string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h := t.hp[ep]
+	if h == nil {
+		h = &health{}
+		t.hp[ep] = h
+	}
+	h.fail++
+	h.dead = time.Now().Add(backoff(h.fail))
+}
+
+func (t *tunnel) markOK(ep string, lat time.Duration) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	h := t.hp[ep]
+	if h == nil {
+		h = &health{}
+		t.hp[ep] = h
+	}
+	h.fail = 0
+	h.dead = time.Time{}
+	if lat > 0 {
+		h.lat = lat
+	}
+}
+
+func (t *tunnel) get() (*cdt.Session, error) {
+	n := t.cfg.conns
+	if n < 1 {
+		n = 1
+	}
+	t.mu.Lock()
+	if len(t.pool) != n {
+		pool := make([]*slot, n)
+		for i := range pool {
+			pool[i] = &slot{}
+		}
+		t.pool = pool
+	}
+	idx := int(t.rr) % n
+	t.rr++
+	sl := t.pool[idx]
+	t.mu.Unlock()
+
+	sl.mu.Lock()
+	defer sl.mu.Unlock()
+	if sl.s != nil {
+		select {
+		case <-sl.s.Closed():
+			sl.s = nil
+		default:
+			if !sl.s.Retired() {
+				return sl.s, nil
+			}
+			sl.s.Close()
+			sl.s = nil
+		}
+	}
+	var lastErr error
+	for i := 0; i < 3; i++ {
+		ep := t.pickEndpoint()
+		if ep == "" {
+			return nil, errors.New("cdt: no endpoint")
+		}
+		s, err := t.dial(ep)
+		if err != nil {
+			t.markFail(ep)
+			lastErr = err
+			continue
+		}
+		t.markOK(ep, 0)
+		sl.s = s
+		return s, nil
+	}
+	return nil, lastErr
+}

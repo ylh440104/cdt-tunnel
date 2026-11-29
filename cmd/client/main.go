@@ -1,0 +1,98 @@
+package main
+
+import (
+	"flag"
+	"log"
+	"net"
+)
+
+func main() {
+	listen := flag.String("listen", "127.0.0.1:1080", "")
+	server := flag.String("server", "", "")
+	sni := flag.String("sni", "", "")
+	sniPool := flag.String("sni-pool", "", "")
+	path := flag.String("path", "/api/v1/ws", "")
+	transport := flag.String("transport", "flv", "")
+	flvPath := flag.String("flv-path", "/live/stream.flv", "")
+	secret := flag.String("secret", "", "")
+	pin := flag.String("pin", "", "")
+	conns := flag.Int("conns", 4, "")
+	padMin := flag.Int("pad-min", 0, "")
+	padMax := flag.Int("pad-max", 0, "")
+	jitter := flag.Int("jitter", 0, "")
+	profile := flag.String("profile", "video", "")
+	rate := flag.Int("rate", 0, "")
+	budget := flag.Int("budget", 0, "")
+	probe := flag.Int("probe", 30, "")
+	upServer := flag.String("up-server", "", "")
+	upSniPool := flag.String("up-sni-pool", "", "")
+	upProfile := flag.String("up-profile", "chat", "")
+	upRate := flag.Int("up-rate", 500000, "")
+	upTransport := flag.String("up-transport", "ws", "")
+	strict := flag.Bool("strict", false, "")
+	flag.Parse()
+
+	if *secret == "" || *server == "" {
+		log.Println("cdt: -server and -secret are required")
+		return
+	}
+
+	cfg := config{
+		eps:        splitList(*server),
+		sni:        *sni,
+		sniPool:    splitList(*sniPool),
+		path:       *path,
+		transport:  *transport,
+		flvPath:    *flvPath,
+		secret:     *secret,
+		pin:        *pin,
+		conns:      *conns,
+		padMin:     *padMin,
+		padMax:     *padMax,
+		jitter:     *jitter,
+		profile:    *profile,
+		rate:       *rate,
+		budget:     int64(*budget),
+		probeEvery: *probe,
+		upEps:      splitList(*upServer),
+		upSniPool:  splitList(*upSniPool),
+		upProfile:  *upProfile,
+		upRate:     *upRate,
+		upTrans:    *upTransport,
+	}
+
+	if reportWarnings(validate(cfg), *strict) {
+		return
+	}
+	t := newTunnel(cfg)
+	if len(cfg.upEps) > 0 {
+		uc := cfg
+		uc.eps = cfg.upEps
+		uc.profile = cfg.upProfile
+		uc.rate = cfg.upRate
+		uc.transport = cfg.upTrans
+		uc.budget = 0
+		if len(cfg.upSniPool) > 0 {
+			uc.sniPool = cfg.upSniPool
+		}
+		up := newTunnel(uc)
+		t.up = up
+		go up.probeLoop()
+	}
+	l, err := net.Listen("tcp", *listen)
+	if err != nil {
+		log.Fatal(err)
+	}
+	log.Printf("cdt: socks5 on %s -> %d endpoint(s)", *listen, len(cfg.eps))
+	go t.probeLoop()
+	for {
+		c, err := l.Accept()
+		if err != nil {
+			return
+		}
+		go func(c net.Conn) {
+			defer c.Close()
+			handleSocks(c, t)
+		}(c)
+	}
+}

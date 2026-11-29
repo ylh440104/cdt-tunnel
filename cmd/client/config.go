@@ -1,0 +1,39 @@
+package main
+
+import (
+	"strings"
+)
+
+type config struct {
+	eps        []string
+	sni        string
+	sniPool    []string
+	path       string
+	transport  string
+	flvPath    string
+	secret     string
+	pin        string
+	conns      int
+	padMin     int
+	padMax     int
+	jitter     int
+	profile    string
+	rate       int
+	budget     int64
+	probeEvery int
+	upEps      []string
+	upSniPool  []string
+	upProfile  string
+	upTrans    string
+	upRate     int
+}
+
+func splitList(raw string) []string {
+	var out []string
+	for _, s := range strings.Split(raw, ",") {
+		if s = strings.TrimSpace(s); s != "" {
+			out = append(out, s)
+		}
+	}
+	return out
+}

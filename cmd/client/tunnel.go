@@ -1,0 +1,98 @@
+package main
+
+import (
+	"crypto/sha256"
+	"crypto/x509"
+	"encoding/hex"
+	"errors"
+	"net"
+	"net/url"
+	"time"
+
+	utls "github.com/refraction-networking/utls"
+
+	"cdt"
+)
+
+func (t *tunnel) dial(server string) (*cdt.Session, error) {
+	cfg := t.cfg
+	d := &net.Dialer{Timeout: 10 * time.Second}
+	raw, err := d.Dial("tcp", server)
+	if err != nil {
+		return nil, err
+	}
+	host := server
+	if h, _, err := net.SplitHostPort(server); err == nil {
+		host = h
+	}
+	sni := cfg.sni
+	if len(cfg.sniPool) > 0 {
+		sni = t.pickSNI()
+	} else if sni == "" {
+		sni = host
+	}
+	uc := utls.UClient(raw, &utls.Config{
+		ServerName:            sni,
+		NextProtos:            []string{"h2", "http/1.1"},
+		InsecureSkipVerify:    true,
+		VerifyPeerCertificate: pinVerifier(cfg.pin),
+	}, utls.HelloChrome_Auto)
+	if err := uc.BuildHandshakeState(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	uc.HandshakeState.Hello.SessionId = cdt.MakeSID([]byte(cfg.secret), sni)
+	if err := uc.MarshalClientHello(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	raw.SetDeadline(time.Now().Add(15 * time.Second))
+	if err := uc.Handshake(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	raw.SetDeadline(time.Time{})
+	var tr cdt.Conn
+	if cfg.transport == "flv" {
+		c, err := cdt.DialFLV(uc, sni, cfg.flvPath+"?token="+url.QueryEscape(cdt.MakeToken([]byte(cfg.secret))))
+		if err != nil {
+			uc.Close()
+			return nil, err
+		}
+		tr = c
+	} else {
+		ws, err := cdt.DialWS(uc, sni, cfg.path, cdt.MakeToken([]byte(cfg.secret)))
+		if err != nil {
+			uc.Close()
+			return nil, err
+		}
+		tr = cdt.NewWSStream(ws)
+	}
+	sess := cdt.NewSession(tr, &cdt.Shaper{
+		PadMin:   cfg.padMin,
+		PadMax:   cfg.padMax,
+		JitterMs: cfg.jitter,
+		Profile:  cfg.profile,
+		Rate:     cfg.rate,
+	})
+	if cfg.budget > 0 {
+		sess.SetBudget(cfg.budget)
+	}
+	return sess, nil
+}
+
+func pinVerifier(pin string) func([][]byte, [][]*x509.Certificate) error {
+	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if pin == "" {
+			return nil
+		}
+		if len(rawCerts) == 0 {
+			return errors.New("cdt: no peer certificate")
+		}
+		sum := sha256.Sum256(rawCerts[0])
+		if hex.EncodeToString(sum[:]) != pin {
+			return errors.New("cdt: pin mismatch")
+		}
+		return nil
+	}
+}
