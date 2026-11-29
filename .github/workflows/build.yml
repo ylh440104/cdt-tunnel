@@ -42,16 +42,6 @@ jobs:
         with:
           go-version-file: tun/go.mod
           cache-dependency-path: tun/go.sum
-      - name: patch gvisor
-        shell: bash
-        run: |
-          set -x
-          G=$(go env GOMODCACHE)/gvisor.dev/gvisor@*
-          echo "gvisor at $G"
-          if [ -f "$G/pkg/tcpip/stack/bridge_test.go" ]; then
-            chmod u+w "$G/pkg/tcpip/stack/bridge_test.go"
-            rm -f "$G/pkg/tcpip/stack/bridge_test.go"
-          fi
       - name: build arm64
         working-directory: tun
         env:
@@ -60,6 +50,12 @@ jobs:
           CGO_ENABLED: '0'
         run: |
           go mod download
+          G=$(go env GOMODCACHE)/gvisor.dev/gvisor@*
+          echo "gvisor at $G"
+          if [ -f "$G/pkg/tcpip/stack/bridge_test.go" ]; then
+            chmod u+w "$G/pkg/tcpip/stack/bridge_test.go"
+            rm -f "$G/pkg/tcpip/stack/bridge_test.go"
+          fi
           go vet ./...
           go build -trimpath -ldflags '-s -w' -o cdt-tun ./cmd/cdt-tun
           ls -l cdt-tun
