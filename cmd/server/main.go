@@ -99,7 +99,7 @@ func main() {
 	}
 	allow := splitCSV(*sniAllow)
 	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate}
-	page := cdt.NewCamo(*camo)
+	page := cdt.NewCamo(*camo, sec)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path == *flv && cdt.CheckAndMarkToken(sec, r.URL.Query().Get("token"), clientIP(r)) {
