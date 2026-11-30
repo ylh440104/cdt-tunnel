@@ -1,6 +1,7 @@
 package cdt
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"crypto/tls"
@@ -9,6 +10,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	quic "github.com/quic-go/quic-go"
 )
 
 var BuiltinSNI = MergeSNI([]string{
@@ -119,6 +122,14 @@ func ProbeSNI(domains []string, alpn string, budget time.Duration, conc int) []s
 			}
 			sem <- struct{}{}
 			defer func() { <-sem }()
+			if alpn == "h3" {
+				if probeH3(dom, 4*time.Second) {
+					mu.Lock()
+					alive = append(alive, dom)
+					mu.Unlock()
+				}
+				return
+			}
 			cfg := &tls.Config{
 				ServerName:         dom,
 				MinVersion:         tls.VersionTLS12,
@@ -148,4 +159,21 @@ func ProbeSNI(domains []string, alpn string, budget time.Duration, conc int) []s
 
 func lowerTrim(s string) string {
 	return strings.ToLower(strings.TrimSpace(s))
+}
+
+func probeH3(dom string, timeout time.Duration) bool {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	cfg := &tls.Config{
+		ServerName:         dom,
+		MinVersion:         tls.VersionTLS13,
+		NextProtos:         []string{"h3"},
+		InsecureSkipVerify: true,
+	}
+	c, err := quic.DialAddr(ctx, dom+":443", cfg, &quic.Config{HandshakeIdleTimeout: timeout})
+	if err != nil {
+		return false
+	}
+	c.CloseWithError(0, "probe")
+	return true
 }
