@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strconv"
 	"strings"
 )
 
@@ -53,7 +54,7 @@ func (c *Camo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case "/", "/index.html":
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Cache-Control", "max-age=300")
-		h.Set("Content-Length", itoa(len(c.page)))
+		h.Set("Content-Length", strconv.Itoa(len(c.page)))
 		w.Write(c.page)
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
