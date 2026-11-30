@@ -197,7 +197,14 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 	var tc net.Conn
 	alpn := ""
 	if ownTLS {
-		t13, err := cdt.HandshakeTLS13(&cdt.PrefixConn{Conn: c, Pre: head}, head, crt, nextProtos)
+		rest := c
+		if len(head) >= 5 {
+			rl := int(head[3])<<8 | int(head[4])
+			if 5+rl < len(head) {
+				rest = &cdt.PrefixConn{Conn: c, Pre: head[5+rl:]}
+			}
+		}
+		t13, err := cdt.HandshakeTLS13(rest, head, crt, nextProtos)
 		if err != nil {
 			c.Close()
 			return
