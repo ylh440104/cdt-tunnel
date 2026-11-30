@@ -224,6 +224,20 @@ func (t *tls13Conn) LocalAddr() net.Addr  { return t.c.LocalAddr() }
 func (t *tls13Conn) RemoteAddr() net.Addr { return t.c.RemoteAddr() }
 
 func (t *tls13Conn) writeRecord(typ byte, payload []byte) error {
+	for len(payload) > 0 {
+		n := len(payload)
+		if n > 16384 {
+			n = 16384
+		}
+		if err := t.writeOneRecord(typ, payload[:n]); err != nil {
+			return err
+		}
+		payload = payload[n:]
+	}
+	return nil
+}
+
+func (t *tls13Conn) writeOneRecord(typ byte, payload []byte) error {
 	if t.wrAE == nil {
 		hdr := []byte{typ, 3, 3, byte(len(payload) >> 8), byte(len(payload))}
 		_, err := t.c.Write(append(hdr, payload...))
