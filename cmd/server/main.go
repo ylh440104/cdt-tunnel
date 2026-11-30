@@ -72,6 +72,7 @@ func main() {
 	h2 := flag.Bool("h2", false, "")
 	ownTLS := flag.Bool("owntls", false, "")
 	quicAddr := flag.String("quic", "", "")
+	udp2Addr := flag.String("udp2", "", "")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -187,6 +188,27 @@ func main() {
 				conn, err := cdt.AcceptQUIC(lq)
 				if err != nil {
 					continue
+				}
+				s, err := cdt.NewSession(conn, sh, sec, false)
+				if err != nil {
+					continue
+				}
+				go keepalive(s)
+				go cdt.Relay(s)
+			}
+		}()
+	}
+	if *udp2Addr != "" {
+		lu, err := cdt.ListenUDP2(*udp2Addr, 200)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("cdt: udp2 listening on %s", *udp2Addr)
+		go func() {
+			for {
+				conn, err := lu.Accept()
+				if err != nil {
+					return
 				}
 				s, err := cdt.NewSession(conn, sh, sec, false)
 				if err != nil {

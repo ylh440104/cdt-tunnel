@@ -23,6 +23,27 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.dialJitter > 0 {
 		time.Sleep(time.Duration(mrand.IntN(cfg.dialJitter)) * time.Millisecond)
 	}
+	if cfg.transport == "udp2" {
+		mbps := float64(cfg.rate)
+		if mbps <= 0 {
+			mbps = 50
+		}
+		c, uerr := cdt.DialUDP2(server, mbps)
+		if uerr != nil {
+			return nil, uerr
+		}
+		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
+		if serr != nil {
+			return nil, serr
+		}
+		if cfg.budget > 0 {
+			sess.SetBudget(cfg.budget)
+		}
+		if cfg.maxAge > 0 {
+			sess.SetMaxAge(time.Duration(cfg.maxAge) * time.Second)
+		}
+		return sess, nil
+	}
 	if cfg.transport == "quic" {
 		host := server
 		if h, _, e := net.SplitHostPort(server); e == nil {
