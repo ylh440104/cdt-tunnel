@@ -54,6 +54,7 @@ func main() {
 	sniAllow := flag.String("sni-allow", "", "")
 	allowAny := flag.Bool("allow-any-sni", false, "")
 	h2 := flag.Bool("h2", false, "")
+	ownTLS := flag.Bool("owntls", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
@@ -175,12 +176,12 @@ func main() {
 		}
 		go func(c net.Conn, ip string) {
 			defer lim.release(ip)
-			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv)
+			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos)
 		}(c, ip)
 	}
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -193,14 +194,28 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		return
 	}
 	c.SetReadDeadline(time.Time{})
-	tc := tls.Server(&cdt.PrefixConn{Conn: c, Pre: head}, tcfg)
-	c.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := tc.Handshake(); err != nil {
-		c.Close()
-		return
+	var tc net.Conn
+	alpn := ""
+	if ownTLS {
+		t13, err := cdt.HandshakeTLS13(&cdt.PrefixConn{Conn: c, Pre: head}, head, crt, nextProtos)
+		if err != nil {
+			c.Close()
+			return
+		}
+		tc = t13
+		alpn = t13.NegotiatedProtocol()
+	} else {
+		ts := tls.Server(&cdt.PrefixConn{Conn: c, Pre: head}, tcfg)
+		c.SetDeadline(time.Now().Add(15 * time.Second))
+		if err := ts.Handshake(); err != nil {
+			c.Close()
+			return
+		}
+		c.SetDeadline(time.Time{})
+		tc = ts
+		alpn = ts.ConnectionState().NegotiatedProtocol
 	}
-	c.SetDeadline(time.Time{})
-	if tc.ConnectionState().NegotiatedProtocol == "h2" {
+	if alpn == "h2" {
 		conn, err := cdt.AcceptH2(tc, bufio.NewReader(tc), flvPath, func(tok string) bool {
 			return cdt.CheckAndMarkToken(sec, tok, remoteIP(c))
 		})
