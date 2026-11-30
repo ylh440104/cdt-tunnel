@@ -9,7 +9,7 @@
 ## 特性
 
 - 三种传输形态：`h2`（HTTP/2 数据流）、`flv`（HTTP chunked 长连接）、`ws`（WebSocket）
-- 可选的**自实现 TLS 1.3 服务端**，握手字节完全可控（`-owntls`）
+- 可选的**自实现 TLS 1.3 服务端**，握手字节完全可控（`-owntls`，实验性，见下方限制）
 - 借 SNI 身份：不需要域名、不需要证书签发，未认证流量透传到真站
 - 双身份：一个 TCP 连接的上下行拆到两条独立隧道，可落在不同 IP
 - 客户端多端点、健康探测、自动降权、按体积/时长轮换
@@ -184,7 +184,8 @@ cdt/
 
 ## 已知限制
 
-- 自实现 TLS 1.3 没有 RFC 8448 测试向量覆盖，也没有 KeyUpdate / session ticket / 0-RTT
+- 自实现 TLS 1.3（`-owntls`）的**密码套件固定为 TLS_AES_128_GCM_SHA256**，与 nginx/OpenSSL 默认偏好的 AES-256-GCM 不同；扩展顺序已对齐。要完全对齐需要把整个密钥调度参数化支持 SHA-384
+- 自实现 TLS 1.3 有 RFC 5869 HKDF 向量、ServerHello 结构、Go 客户端完整握手三组测试，但没有 KeyUpdate / session ticket / 0-RTT，也没有 RFC 8448 全流程向量
 - SOCKS5 只支持 CONNECT 和 UDP ASSOCIATE，没有 BIND
 - 单条 TCP 连接内仍有队头阻塞（靠多连接缓解）
 - 没有 QUIC 传输（弱网表现不如 hysteria2）
