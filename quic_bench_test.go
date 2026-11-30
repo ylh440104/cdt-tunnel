@@ -1,7 +1,6 @@
 package cdt
 
 import (
-	"crypto/rand"
 	"crypto/tls"
 	"io"
 	"testing"
