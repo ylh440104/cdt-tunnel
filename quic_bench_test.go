@@ -1,7 +1,6 @@
 package cdt
 
 import (
-	"crypto/tls"
 	"io"
 	"testing"
 	"time"
