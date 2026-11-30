@@ -11,9 +11,11 @@ import (
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
+	"crypto/sha512"
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
+	"hash"
 	"io"
 	"net"
 	"time"
@@ -52,17 +54,22 @@ type chInfo struct {
 	sigAlgs  []uint16
 }
 
-func hkdfExtract(salt, ikm []byte) []byte {
-	return hmacSHA256(salt, ikm)
+func hkdfExtract(h func() hash.Hash, salt, ikm []byte) []byte {
+	m := hmac.New(h, salt)
+	m.Write(ikm)
+	return m.Sum(nil)
 }
 
-func hkdfExpandOnly(prk, info []byte, n int) []byte {
+func hkdfExpandOnly(h func() hash.Hash, prk, info []byte, n int) []byte {
 	out := make([]byte, 0, n)
 	var prev []byte
 	for i := byte(1); len(out) < n; i++ {
-		m := hmacSHA256(prk, append(append(prev, info...), i))
-		prev = m
-		out = append(out, m...)
+		mm := hmac.New(h, prk)
+		mm.Write(prev)
+		mm.Write(info)
+		mm.Write([]byte{i})
+		prev = mm.Sum(nil)
+		out = append(out, prev...)
 	}
 	return out[:n]
 }
@@ -77,12 +84,12 @@ func labelHeader(n int, label string, ctx []byte) []byte {
 	return hdr
 }
 
-func expandLabel(secret []byte, label string, ctx []byte, n int) []byte {
-	return hkdfExpandOnly(secret, labelHeader(n, label, ctx), n)
+func expandLabel(h func() hash.Hash, secret []byte, label string, ctx []byte, n int) []byte {
+	return hkdfExpandOnly(h, secret, labelHeader(n, label, ctx), n)
 }
 
-func deriveSecret(secret []byte, label string, transcript []byte) []byte {
-	return expandLabel(secret, label, transcript, 32)
+func deriveSecret(h func() hash.Hash, secret []byte, label string, transcript []byte) []byte {
+	return expandLabel(h, secret, label, transcript, h().Size())
 }
 
 func parseCH13(head []byte) (*chInfo, error) {
@@ -343,6 +350,30 @@ func hmacSHA256(key, data []byte) []byte {
 
 func ecdhCurve() ecdh.Curve { return ecdh.X25519() }
 
+type suite struct {
+	cipher uint16
+	hash   func() hash.Hash
+	keyLen int
+}
+
+func pickSuite(ciphers []uint16) suite {
+	for _, c := range ciphers {
+		if c == uint16(tls13AES256) {
+			return suite{cipher: uint16(tls13AES256), hash: sha512.New384, keyLen: 32}
+		}
+	}
+	for _, c := range ciphers {
+		if c == uint16(tls13AES128) {
+			return suite{cipher: uint16(tls13AES128), hash: sha256.New, keyLen: 16}
+		}
+	}
+	return suite{cipher: uint16(tls13AES128), hash: sha256.New, keyLen: 16}
+}
+
+func emptyHash(h func() hash.Hash) []byte {
+	return h().Sum(nil)
+}
+
 func buildServerHello(sid, srvPub []byte, ciphers []uint16) []byte {
 	var body []byte
 	body = append(body, 3, 3)
@@ -351,8 +382,7 @@ func buildServerHello(sid, srvPub []byte, ciphers []uint16) []byte {
 	body = append(body, rnd...)
 	body = append(body, byte(len(sid)))
 	body = append(body, sid...)
-	cs := uint16(tls13AES128)
-	_ = ciphers
+	cs := pickSuite(ciphers).cipher
 	body = append(body, byte(cs>>8), byte(cs&0xff))
 	body = append(body, 0)
 	var exts []byte
@@ -398,6 +428,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	}
 	srvPub := priv.PublicKey().Bytes()
 
+	su := pickSuite(info.ciphers)
 	sh := buildServerHello(info.session, srvPub, info.ciphers)
 
 	t := &tls13Conn{c: c, br: bufio.NewReaderSize(c, 64*1024), alpn: alpn}
@@ -405,21 +436,21 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 		return nil, err
 	}
 
-	th := sha256.New()
+	th := su.hash()
 	th.Write(info.msg)
 	th.Write(sh)
 	chsHash := th.Sum(nil)
 
-	early := hkdfExtract(nil, make([]byte, 32))
-	derived := deriveSecret(early, "derived", sha256Sum(nil))
-	hsSecret := hkdfExtract(derived, shared)
-	cHs := deriveSecret(hsSecret, "c hs traffic", chsHash)
-	sHs := deriveSecret(hsSecret, "s hs traffic", chsHash)
+	early := hkdfExtract(su.hash, nil, make([]byte, 32))
+	derived := deriveSecret(su.hash, early, "derived", emptyHash(su.hash))
+	hsSecret := hkdfExtract(su.hash, derived, shared)
+	cHs := deriveSecret(su.hash, hsSecret, "c hs traffic", chsHash)
+	sHs := deriveSecret(su.hash, hsSecret, "s hs traffic", chsHash)
 
-	sKey := expandLabel(sHs, "key", nil, 16)
-	sIV := expandLabel(sHs, "iv", nil, 12)
-	cKey := expandLabel(cHs, "key", nil, 16)
-	cIV := expandLabel(cHs, "iv", nil, 12)
+	sKey := expandLabel(su.hash, sHs, "key", nil, su.keyLen)
+	sIV := expandLabel(su.hash, sHs, "iv", nil, 12)
+	cKey := expandLabel(su.hash, cHs, "key", nil, su.keyLen)
+	cIV := expandLabel(su.hash, cHs, "iv", nil, 12)
 	if t.wrAE, err = newGCM(sKey); err != nil {
 		return nil, err
 	}
@@ -481,7 +512,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	th.Write(cv)
 
 	finHash := th.Sum(nil)
-	finishedKey := expandLabel(sHs, "finished", nil, 32)
+	finishedKey := expandLabel(su.hash, sHs, "finished", nil, su.hash().Size())
 	verify := hmacSHA256(finishedKey, finHash)
 	var fin []byte
 	hsHeader(tlsHsFinished, verify, &fin)
@@ -491,11 +522,11 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	th.Write(fin)
 	appHash := th.Sum(nil)
 
-	master := hkdfExtract(deriveSecret(hsSecret, "derived", sha256Sum(nil)), make([]byte, 32))
-	cAp := deriveSecret(master, "c ap traffic", appHash)
-	sAp := deriveSecret(master, "s ap traffic", appHash)
+	master := hkdfExtract(su.hash, deriveSecret(su.hash, hsSecret, "derived", emptyHash(su.hash)), make([]byte, 32))
+	cAp := deriveSecret(su.hash, master, "c ap traffic", appHash)
+	sAp := deriveSecret(su.hash, master, "s ap traffic", appHash)
 
-	cFinKey := expandLabel(cHs, "finished", nil, 32)
+	cFinKey := expandLabel(su.hash, cHs, "finished", nil, su.hash().Size())
 	want := hmacSHA256(cFinKey, appHash)
 	got, err := t.readHandshakeMsg()
 	if err != nil {
@@ -508,15 +539,15 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 		return nil, errTLS13
 	}
 
-	if t.wrAE, err = newGCM(expandLabel(sAp, "key", nil, 16)); err != nil {
+	if t.wrAE, err = newGCM(expandLabel(su.hash, sAp, "key", nil, su.keyLen)); err != nil {
 		return nil, err
 	}
-	t.wrIV = expandLabel(sAp, "iv", nil, 12)
+	t.wrIV = expandLabel(su.hash, sAp, "iv", nil, 12)
 	t.wrS = 0
-	if t.readAE, err = newGCM(expandLabel(cAp, "key", nil, 16)); err != nil {
+	if t.readAE, err = newGCM(expandLabel(su.hash, cAp, "key", nil, su.keyLen)); err != nil {
 		return nil, err
 	}
-	t.readIV = expandLabel(cAp, "iv", nil, 12)
+	t.readIV = expandLabel(su.hash, cAp, "iv", nil, 12)
 	t.readS = 0
 	return t, nil
 }

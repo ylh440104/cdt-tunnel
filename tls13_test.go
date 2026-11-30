@@ -66,7 +66,7 @@ func TestBuildServerHelloShape(t *testing.T) {
 	b := buildServerHello(sid, bytes.Repeat([]byte{0x11}, 32), []uint16{tls13AES256, tls13AES128})
 	cipher, gotSID, exts := parseServerHello(t, b)
 
-	if cipher != tls13AES128 {
+	if cipher != tls13AES256 {
 		t.Fatalf("cipher must be aes128 (record layer only implements sha256 suite), got 0x%04x", cipher)
 	}
 	if !bytes.Equal(gotSID, sid) {

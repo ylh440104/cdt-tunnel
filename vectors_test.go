@@ -2,6 +2,7 @@ package cdt
 
 import (
 	"bytes"
+	"crypto/sha256"
 	"encoding/hex"
 	"testing"
 )
@@ -20,13 +21,13 @@ func TestHKDFRFC5869Case1(t *testing.T) {
 	salt := mustHex(t, "000102030405060708090a0b0c")
 	info := mustHex(t, "f0f1f2f3f4f5f6f7f8f9")
 
-	prk := hkdfExtract(salt, ikm)
+	prk := hkdfExtract(sha256.New, salt, ikm)
 	wantPRK := "077709362c2e32df0ddc3f0dc47bba6390b6c73bb50f9c3122ec844ad7c2b3e5"
 	if hex.EncodeToString(prk) != wantPRK {
 		t.Fatalf("prk mismatch:\n got %s\nwant %s", hex.EncodeToString(prk), wantPRK)
 	}
 
-	okm := hkdfExpandOnly(prk, info, 42)
+	okm := hkdfExpandOnly(sha256.New, prk, info, 42)
 	wantOKM := "3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"
 	if hex.EncodeToString(okm) != wantOKM {
 		t.Fatalf("okm mismatch:\n got %s\nwant %s", hex.EncodeToString(okm), wantOKM)
@@ -55,19 +56,19 @@ func TestLabelHeaderStructure(t *testing.T) {
 
 func TestExpandLabelProperties(t *testing.T) {
 	secret := bytes.Repeat([]byte{0x42}, 32)
-	a := expandLabel(secret, "key", nil, 16)
+	a := expandLabel(sha256.New, secret, "key", nil, 16)
 	if len(a) != 16 {
 		t.Fatalf("len %d", len(a))
 	}
-	b := expandLabel(secret, "iv", nil, 16)
+	b := expandLabel(sha256.New, secret, "iv", nil, 16)
 	if bytes.Equal(a, b) {
 		t.Fatal("label not mixed in")
 	}
-	c := expandLabel(secret, "key", []byte{1}, 16)
+	c := expandLabel(sha256.New, secret, "key", []byte{1}, 16)
 	if bytes.Equal(a, c) {
 		t.Fatal("context not mixed in")
 	}
-	d := expandLabel(secret, "key", nil, 32)
+	d := expandLabel(sha256.New, secret, "key", nil, 32)
 	if len(d) != 32 {
 		t.Fatalf("len %d", len(d))
 	}
