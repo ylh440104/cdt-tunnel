@@ -143,14 +143,24 @@ func parseCH13(head []byte) (*chInfo, error) {
 		data := p[:el]
 		switch et {
 		case 51:
-			if len(data) >= 4 {
-				gl := int(binary.BigEndian.Uint16(data[0:]))
-				if 2+gl <= len(data) {
-					group := binary.BigEndian.Uint16(data[2:])
-					kl := int(binary.BigEndian.Uint16(data[4:]))
-					if group == 29 && 6+kl <= len(data) {
-						info.keyShare = data[6 : 6+kl]
+			if len(data) >= 2 {
+				total := int(binary.BigEndian.Uint16(data[0:]))
+				q := data[2:]
+				if total > len(q) {
+					total = len(q)
+				}
+				q = q[:total]
+				for len(q) >= 4 {
+					group := binary.BigEndian.Uint16(q[0:])
+					kl := int(binary.BigEndian.Uint16(q[2:]))
+					if len(q) < 4+kl {
+						break
 					}
+					if group == 29 {
+						info.keyShare = q[4 : 4+kl]
+						break
+					}
+					q = q[4+kl:]
 				}
 			}
 		case 16:
