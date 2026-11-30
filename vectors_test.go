@@ -68,8 +68,11 @@ func TestExpandLabelProperties(t *testing.T) {
 		t.Fatal("context not mixed in")
 	}
 	d := expandLabel(secret, "key", nil, 32)
-	if !bytes.Equal(a, d[:16]) {
-		t.Fatal("expand must be prefix-consistent")
+	if len(d) != 32 {
+		t.Fatalf("len %d", len(d))
+	}
+	if bytes.Equal(a, d[:16]) {
+		t.Fatal("output length is bound into the label, prefixes must differ")
 	}
 }
 
