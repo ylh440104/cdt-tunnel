@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"net"
 	"os"
 	"time"
 
@@ -51,13 +52,32 @@ func quicConfig() *quic.Config {
 	}
 }
 
+func quicUDPConn(addr *net.UDPAddr) (*net.UDPConn, error) {
+	c, err := net.ListenUDP("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c.SetReadBuffer(8 << 20)
+	c.SetWriteBuffer(8 << 20)
+	return c, nil
+}
+
 func ListenQUIC(addr string, cert tls.Certificate, alpn string) (*quic.Listener, error) {
 	cfg := &tls.Config{
 		Certificates: []tls.Certificate{cert},
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{alpn},
 	}
-	return quic.ListenAddr(addr, cfg, quicConfig())
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := quicUDPConn(uaddr)
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{Conn: c}
+	return tr.Listen(cfg, quicConfig())
 }
 
 func AcceptQUIC(l *quic.Listener) (Conn, error) {
@@ -85,9 +105,18 @@ func DialQUIC(addr, sni, alpn string, pin func([][]byte, [][]*x509.Certificate) 
 		InsecureSkipVerify:    true,
 		VerifyPeerCertificate: pin,
 	}
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	uc, err := quicUDPConn(nil)
+	if err != nil {
+		return nil, err
+	}
+	tr := &quic.Transport{Conn: uc}
 	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
 	defer cancel()
-	c, err := quic.DialAddr(ctx, addr, cfg, quicConfig())
+	c, err := tr.Dial(ctx, uaddr, cfg, quicConfig())
 	if err != nil {
 		return nil, err
 	}
