@@ -411,6 +411,9 @@ func (st *Stream) Read(p []byte) (int, error) {
 
 func (st *Stream) Write(p []byte) (int, error) {
 	total := 0
+	if st.s.tr != nil {
+		st.s.tr.addIn(len(p))
+	}
 	for len(p) > 0 {
 		n := len(p)
 		if lim := st.s.sha.FrameChunk(); n > lim {
@@ -473,10 +476,11 @@ type traceStat struct {
 	n    [8]int64
 	byt  [8]int64
 	hist map[int]int
+	inp  map[int]int
 }
 
 func newTraceStat() *traceStat {
-	return &traceStat{hist: make(map[int]int, 4096)}
+	return &traceStat{hist: make(map[int]int, 4096), inp: make(map[int]int, 4096)}
 }
 
 func (t *traceStat) add(typ, size int) {
@@ -487,6 +491,12 @@ func (t *traceStat) add(typ, size int) {
 	t.n[typ]++
 	t.byt[typ] += int64(size)
 	t.hist[size]++
+	t.mu.Unlock()
+}
+
+func (t *traceStat) addIn(n int) {
+	t.mu.Lock()
+	t.inp[n]++
 	t.mu.Unlock()
 }
 
@@ -502,6 +512,16 @@ func (t *traceStat) dump(tag string) {
 	}
 	fmt.Fprintf(os.Stderr, "TRACE %s total_bytes=%d\n", tag, total)
 	kept := 0
+	for size, cnt := range t.inp {
+		if cnt > 50 {
+			fmt.Fprintf(os.Stderr, "TRACE %s input=%d n=%d\n", tag, size, cnt)
+			kept++
+			if kept > 20 {
+				break
+			}
+		}
+	}
+	kept = 0
 	for size, cnt := range t.hist {
 		if cnt > 50 {
 			fmt.Fprintf(os.Stderr, "TRACE %s size=%d n=%d\n", tag, size, cnt)
