@@ -441,7 +441,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	th.Write(sh)
 	chsHash := th.Sum(nil)
 
-	early := hkdfExtract(su.hash, nil, make([]byte, 32))
+	early := hkdfExtract(su.hash, nil, make([]byte, su.hash().Size()))
 	derived := deriveSecret(su.hash, early, "derived", emptyHash(su.hash))
 	hsSecret := hkdfExtract(su.hash, derived, shared)
 	cHs := deriveSecret(su.hash, hsSecret, "c hs traffic", chsHash)
@@ -513,7 +513,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 
 	finHash := th.Sum(nil)
 	finishedKey := expandLabel(su.hash, sHs, "finished", nil, su.hash().Size())
-	verify := hmacSHA256(finishedKey, finHash)
+	verify := hmacWith(su.hash, finishedKey, finHash)
 	var fin []byte
 	hsHeader(tlsHsFinished, verify, &fin)
 	if err := t.writeRecord(tlsRecHandshake, fin); err != nil {
@@ -522,12 +522,12 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	th.Write(fin)
 	appHash := th.Sum(nil)
 
-	master := hkdfExtract(su.hash, deriveSecret(su.hash, hsSecret, "derived", emptyHash(su.hash)), make([]byte, 32))
+	master := hkdfExtract(su.hash, deriveSecret(su.hash, hsSecret, "derived", emptyHash(su.hash)), make([]byte, su.hash().Size()))
 	cAp := deriveSecret(su.hash, master, "c ap traffic", appHash)
 	sAp := deriveSecret(su.hash, master, "s ap traffic", appHash)
 
 	cFinKey := expandLabel(su.hash, cHs, "finished", nil, su.hash().Size())
-	want := hmacSHA256(cFinKey, appHash)
+	want := hmacWith(su.hash, cFinKey, appHash)
 	got, err := t.readHandshakeMsg()
 	if err != nil {
 		return nil, err
@@ -629,4 +629,10 @@ func signCertVerify(cert tls.Certificate, transcript []byte) (uint16, []byte, er
 		return 0x0403, sig, err
 	}
 	return 0, nil, errTLS13
+}
+
+func hmacWith(h func() hash.Hash, key, data []byte) []byte {
+	m := hmac.New(h, key)
+	m.Write(data)
+	return m.Sum(nil)
 }
