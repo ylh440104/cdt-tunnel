@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"strings"
+	"time"
 
 	"cdt"
 )
@@ -58,6 +59,19 @@ func main() {
 	}
 
 	secBytes := []byte(*secret)
+	if *sni == "" || *sni == "auto" || *sni == "random" {
+		*sni = cdt.PickSNI(*secret, "", cdt.BuiltinSNI)
+		log.Printf("cdt: sni derived -> %s", *sni)
+	} else if *sni == "probe" {
+		alive := cdt.ProbeSNI(cdt.BuiltinSNI, "", 6*time.Second, 16)
+		if len(alive) > 0 {
+			*sni = cdt.PickSNI(*secret, "", alive)
+			log.Printf("cdt: sni probed(%d alive) -> %s", len(alive), *sni)
+		} else {
+			*sni = cdt.PickSNI(*secret, "", cdt.BuiltinSNI)
+			log.Printf("cdt: sni probe failed, fallback -> %s", *sni)
+		}
+	}
 	if *path == "" {
 		*path = cdt.DeriveWSPath(secBytes)
 	}
