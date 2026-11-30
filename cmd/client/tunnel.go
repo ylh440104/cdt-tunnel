@@ -23,6 +23,33 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.dialJitter > 0 {
 		time.Sleep(time.Duration(mrand.IntN(cfg.dialJitter)) * time.Millisecond)
 	}
+	if cfg.transport == "quic" {
+		host := server
+		if h, _, e := net.SplitHostPort(server); e == nil {
+			host = h
+		}
+		qsni := cfg.sni
+		if len(cfg.sniPool) > 0 {
+			qsni = t.pickSNI()
+		} else if qsni == "" {
+			qsni = host
+		}
+		c, qerr := cdt.DialQUIC(server, qsni, cdt.DeriveALPN([]byte(cfg.secret)), loadPin(cfg.pin, cfg.tofu).verify)
+		if qerr != nil {
+			return nil, qerr
+		}
+		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
+		if serr != nil {
+			return nil, serr
+		}
+		if cfg.budget > 0 {
+			sess.SetBudget(cfg.budget)
+		}
+		if cfg.maxAge > 0 {
+			sess.SetMaxAge(time.Duration(cfg.maxAge) * time.Second)
+		}
+		return sess, nil
+	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
 	raw, err := d.Dial("tcp", server)
 	if err != nil {
@@ -78,18 +105,6 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	}
 	raw.SetDeadline(time.Time{})
 	var tr cdt.Conn
-	if cfg.transport == "quic" {
-		c, qerr := cdt.DialQUIC(server, sni, cdt.DeriveALPN([]byte(cfg.secret)), loadPin(cfg.pin, cfg.tofu).verify)
-		if qerr != nil {
-			uc.Close()
-			return nil, qerr
-		}
-		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
-		if serr != nil {
-			return nil, serr
-		}
-		return sess, nil
-	}
 	if cfg.transport == "flv" || cfg.transport == "h2" {
 		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeToken([]byte(cfg.secret)))
 		var c cdt.Conn
