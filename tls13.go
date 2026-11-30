@@ -4,7 +4,7 @@ import (
 	"bufio"
 	"crypto"
 	"crypto/aes"
-	"crypto/cipher"
+	gcipher "crypto/cipher"
 	"crypto/ecdh"
 	"crypto/ecdsa"
 	"crypto/hmac"
@@ -184,10 +184,10 @@ func parseCH13(head []byte) (*chInfo, error) {
 type tls13Conn struct {
 	c      net.Conn
 	br     *bufio.Reader
-	readAE cipher.AEAD
+	readAE gcipher.AEAD
 	readIV []byte
 	readS  uint64
-	wrAE   cipher.AEAD
+	wrAE   gcipher.AEAD
 	wrIV   []byte
 	wrS    uint64
 	rbuf   []byte
@@ -345,7 +345,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	shBody = append(shBody, rnd...)
 	shBody = append(shBody, byte(len(info.session)))
 	shBody = append(shBody, info.session...)
-	shBody = append(shBody, byte(tls13AES128>>8), byte(tls13AES128))
+	shBody = append(shBody, byte(tls13AES128>>8), byte(tls13AES128&0xff))
 	shBody = append(shBody, 0)
 	var exts []byte
 	exts = append(exts, 0, 43, 0, 2, 3, 4)
@@ -499,12 +499,12 @@ func (t *tls13Conn) readHandshakeMsg() ([]byte, error) {
 	return out[:4+l], nil
 }
 
-func newGCM(key []byte) (cipher.AEAD, error) {
+func newGCM(key []byte) (gcipher.AEAD, error) {
 	b, err := aes.NewCipher(key)
 	if err != nil {
 		return nil, err
 	}
-	return cipher.NewGCM(b)
+	return gcipher.NewGCM(b)
 }
 
 func sha256Sum(b []byte) []byte {
