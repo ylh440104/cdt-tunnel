@@ -52,6 +52,13 @@ func main() {
 	passMax := flag.Int64("pass-max", 1048576, "")
 	secretFile := flag.String("secret-file", "", "")
 	flag.Parse()
+	if *secretFile != "" {
+		if b, err := os.ReadFile(*secretFile); err == nil {
+			*secret = strings.TrimSpace(string(b))
+		} else {
+			log.Fatal(err)
+		}
+	}
 
 	if *cert == "" || *key == "" || *secret == "" {
 		if !*plain || *secret == "" {
@@ -68,11 +75,6 @@ func main() {
 		Certificates: []tls.Certificate{crt},
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"http/1.1"},
-	}
-	if *secretFile != "" {
-		if b, err := os.ReadFile(*secretFile); err == nil {
-			*secret = strings.TrimSpace(string(b))
-		}
 	}
 	sec := []byte(*secret)
 	allow := splitCSV(*sniAllow)
