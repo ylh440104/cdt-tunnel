@@ -39,8 +39,8 @@ func main() {
 	cert := flag.String("cert", "", "")
 	key := flag.String("key", "", "")
 	secret := flag.String("secret", "", "")
-	mask := flag.String("mask", "/api/v1/ws", "")
-	flv := flag.String("flv", "/live/stream.flv", "")
+	mask := flag.String("mask", "", "")
+	flv := flag.String("flv", "", "")
 	camo := flag.String("camo", "", "")
 	fallback := flag.String("fallback", "", "")
 	padMin := flag.Int("pad-min", 0, "")
@@ -91,6 +91,12 @@ func main() {
 		NextProtos:   nextProtos,
 	}
 	sec := []byte(*secret)
+	if *flv == "" {
+		*flv = cdt.DeriveFLVPath(sec)
+	}
+	if *mask == "" {
+		*mask = cdt.DeriveWSPath(sec)
+	}
 	allow := splitCSV(*sniAllow)
 	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate}
 	page := cdt.NewCamo(*camo)

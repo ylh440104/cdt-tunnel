@@ -13,9 +13,9 @@ func main() {
 	server := flag.String("server", "", "")
 	sni := flag.String("sni", "", "")
 	sniPool := flag.String("sni-pool", "", "")
-	path := flag.String("path", "/api/v1/ws", "")
+	path := flag.String("path", "", "")
 	transport := flag.String("transport", "flv", "")
-	flvPath := flag.String("flv-path", "/live/stream.flv", "")
+	flvPath := flag.String("flv-path", "", "")
 	secret := flag.String("secret", "", "")
 	secretFile := flag.String("secret-file", "", "")
 	pin := flag.String("pin", "", "")
@@ -55,6 +55,13 @@ func main() {
 		return
 	}
 
+	secBytes := []byte(*secret)
+	if *path == "" {
+		*path = cdt.DeriveWSPath(secBytes)
+	}
+	if *flvPath == "" {
+		*flvPath = cdt.DeriveFLVPath(secBytes)
+	}
 	cfg := config{
 		eps:        splitList(*server),
 		sni:        *sni,
