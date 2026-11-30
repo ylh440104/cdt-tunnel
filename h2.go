@@ -34,19 +34,25 @@ type h2Conn struct {
 	wmu      sync.Mutex
 	mu       sync.Mutex
 	rbuf     []byte
+	used     int32
 	sendWin  int64
 	streamID uint32
 	eof      bool
 }
 
 func settingsPayload() []byte {
-	b := make([]byte, 0, 6)
-	var t [6]byte
-	binary.BigEndian.PutUint16(t[:], 4)
-	binary.BigEndian.PutUint32(t[2:], 1<<22)
-	b = append(b, t[:]...)
+	params := [][2]uint32{{1, 65536}, {2, 0}, {3, 1000}, {4, 6291456}, {6, 262144}}
+	b := make([]byte, 0, 6*len(params))
+	for _, p := range params {
+		var t [6]byte
+		binary.BigEndian.PutUint16(t[:], uint16(p[0]))
+		binary.BigEndian.PutUint32(t[2:], p[1])
+		b = append(b, t[:]...)
+	}
 	return b
 }
+
+const h2InitWin = 6291456
 
 func u32(v uint32) []byte {
 	var b [4]byte
@@ -177,8 +183,13 @@ func (h *h2Conn) Read(p []byte) (int, error) {
 		case h2Data:
 			if len(pl) > 0 {
 				h.rbuf = pl
-				h.writeFrame(h2WindowUpdate, 0, 0, u32(uint32(len(pl))))
-				h.writeFrame(h2WindowUpdate, 0, sid, u32(uint32(len(pl))))
+				h.used += int32(len(pl))
+				if h.used >= h2InitWin/2 {
+					n := uint32(h.used)
+					h.used = 0
+					h.writeFrame(h2WindowUpdate, 0, 0, u32(n))
+					h.writeFrame(h2WindowUpdate, 0, sid, u32(n))
+				}
 			}
 			if flags&h2FlagEndStream != 0 {
 				h.eof = true
@@ -248,6 +259,7 @@ func DialH2(c net.Conn, host, path string) (Conn, error) {
 	if err := h.writeFrame(h2Settings, 0, 0, settingsPayload()); err != nil {
 		return nil, err
 	}
+	h.writeFrame(h2WindowUpdate, 0, 0, u32(15663105))
 	hdr := encodeHeaders([][2]string{
 		{":method", "GET"},
 		{":scheme", "https"},
@@ -255,7 +267,14 @@ func DialH2(c net.Conn, host, path string) (Conn, error) {
 		{":path", path},
 		{"user-agent", flvUA},
 		{"accept", "*/*"},
+		{"accept-encoding", "gzip, deflate, br"},
+		{"accept-language", "zh-CN,zh;q=0.9,en;q=0.8"},
 		{"referer", "https://" + host + "/"},
+		{"origin", "https://" + host},
+		{"sec-fetch-dest", "video"},
+		{"sec-fetch-mode", "no-cors"},
+		{"sec-fetch-site", "cross-site"},
+		{"priority", "u=3, i"},
 	})
 	if err := h.writeFrame(h2Headers, 0, 1, hdr); err != nil {
 		return nil, err
@@ -328,8 +347,9 @@ func AcceptH2(c net.Conn, br *bufio.Reader, prefix string, token func(string) bo
 	}
 	resp := encodeHeaders([][2]string{
 		{":status", "200"},
-		{"content-type", "video/mp4"},
+		{"content-type", "video/x-flv"},
 		{"cache-control", "no-cache"},
+		{"access-control-allow-origin", "*"},
 	})
 	if err := h.writeFrame(h2Headers, 0, h.streamID, resp); err != nil {
 		return nil, err
