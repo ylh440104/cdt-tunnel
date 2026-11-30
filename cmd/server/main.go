@@ -16,6 +16,7 @@ import (
 )
 
 var lim *ipLimiter
+var frontedMode bool
 
 type connListener struct {
 	ch   chan net.Conn
@@ -55,6 +56,7 @@ func main() {
 	allowAny := flag.Bool("allow-any-sni", false, "")
 	h2 := flag.Bool("h2", false, "")
 	ownTLS := flag.Bool("owntls", false, "")
+	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
@@ -156,6 +158,7 @@ func main() {
 		log.Fatal(err)
 	}
 	lim = newIPLimiter(*maxPerIP)
+	frontedMode = *fronted
 	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
 	go srv.Serve(cl)
 
@@ -189,7 +192,11 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		return
 	}
 	sni, sid, _, perr := cdt.ParseClientHello(head)
-	if perr != nil || !cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c)) {
+	authed := perr == nil && cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c))
+	if frontedMode {
+		authed = true
+	}
+	if !authed {
 		passthrough(c, head, sni, fb, allow, passMax, anySNI)
 		return
 	}
@@ -298,6 +305,17 @@ func keepalive(s *cdt.Session) {
 }
 
 func clientIP(r *http.Request) string {
+	if frontedMode {
+		if v := r.Header.Get("CF-Connecting-IP"); v != "" {
+			return v
+		}
+		if v := r.Header.Get("X-Forwarded-For"); v != "" {
+			if i := strings.IndexByte(v, ','); i > 0 {
+				return strings.TrimSpace(v[:i])
+			}
+			return strings.TrimSpace(v)
+		}
+	}
 	host, _, err := net.SplitHostPort(r.RemoteAddr)
 	if err != nil {
 		return r.RemoteAddr
