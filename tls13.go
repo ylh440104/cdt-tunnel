@@ -382,12 +382,19 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	shBody = append(shBody, rnd...)
 	shBody = append(shBody, byte(len(info.session)))
 	shBody = append(shBody, info.session...)
-	shBody = append(shBody, byte(tls13AES128>>8), byte(tls13AES128&0xff))
+	cs := uint16(tls13AES128)
+	for _, c := range info.ciphers {
+		if c == tls13AES256 {
+			cs = tls13AES256
+			break
+		}
+	}
+	shBody = append(shBody, byte(cs>>8), byte(cs&0xff))
 	shBody = append(shBody, 0)
 	var exts []byte
-	exts = append(exts, 0, 43, 0, 2, 3, 4)
 	exts = append(exts, 0, 51, 0, 36, 0, 29, 0, 32)
 	exts = append(exts, srvPub...)
+	exts = append(exts, 0, 43, 0, 2, 3, 4)
 	shBody = append(shBody, byte(len(exts)>>8), byte(len(exts)))
 	shBody = append(shBody, exts...)
 
