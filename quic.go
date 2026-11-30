@@ -47,9 +47,8 @@ func quicConfig() *quic.Config {
 		InitialConnectionReceiveWindow: 16 << 20,
 		MaxConnectionReceiveWindow:     128 << 20,
 		EnableDatagrams:                false,
+		DisablePathMTUDiscovery:        false,
 		MaxIncomingStreams:             64,
-		InitialPacketSize:              1350,
-		DisablePathMTUDiscovery:        true,
 	}
 }
 
