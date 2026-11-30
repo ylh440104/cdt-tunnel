@@ -11,6 +11,8 @@ import (
 
 const brutalMinWindowPackets = 32
 
+const brutalGain = 1.5
+
 type brutalSender struct {
 	rttStats        *utils.RTTStats
 	clock           Clock
@@ -55,10 +57,10 @@ func (b *brutalSender) window() protocol.ByteCount {
 	if rtt <= 0 {
 		rtt = 100 * time.Millisecond
 	}
-	if rtt > 200*time.Millisecond {
-		rtt = 200 * time.Millisecond
+	if rtt > time.Second {
+		rtt = time.Second
 	}
-	w := protocol.ByteCount(float64(b.rate) * rtt.Seconds())
+	w := protocol.ByteCount(float64(b.rate) * rtt.Seconds() * brutalGain)
 	min := b.maxDatagramSize * brutalMinWindowPackets
 	if w < min {
 		w = min
