@@ -2,11 +2,15 @@ package cdt
 
 import (
 	"io"
+	"os"
 	"testing"
 	"time"
 )
 
 func TestQUICThroughput(t *testing.T) {
+	if os.Getenv("CDT_BENCH") == "" {
+		t.Skip("set CDT_BENCH=1 to run")
+	}
 	crt := testCert(t)
 	l, err := ListenQUIC("127.0.0.1:0", crt, "h3-bench")
 	if err != nil {
