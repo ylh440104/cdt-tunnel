@@ -16,6 +16,7 @@ type brutalSender struct {
 	clock           Clock
 	rate            protocol.ByteCount
 	maxDatagramSize protocol.ByteCount
+	pacer           *pacer
 }
 
 var (
@@ -39,12 +40,14 @@ func NewBrutalSender(rttStats *utils.RTTStats, maxDatagramSize protocol.ByteCoun
 	if maxDatagramSize == 0 {
 		maxDatagramSize = protocol.ByteCount(protocol.InitialPacketSize)
 	}
-	return &brutalSender{
+	b := &brutalSender{
 		rttStats:        rttStats,
 		clock:           DefaultClock{},
 		rate:            brutalRate(),
 		maxDatagramSize: maxDatagramSize,
 	}
+	b.pacer = newPacer(func() Bandwidth { return Bandwidth(b.rate * 8) })
+	return b
 }
 
 func (b *brutalSender) window() protocol.ByteCount {
@@ -66,11 +69,14 @@ func (b *brutalSender) window() protocol.ByteCount {
 	return w
 }
 
-func (b *brutalSender) TimeUntilSend(protocol.ByteCount) time.Time { return time.Time{} }
+func (b *brutalSender) TimeUntilSend(protocol.ByteCount) time.Time { return b.pacer.TimeUntilSend() }
 
-func (b *brutalSender) HasPacingBudget(time.Time) bool { return true }
+func (b *brutalSender) HasPacingBudget(now time.Time) bool {
+	return b.pacer.Budget(now) >= b.maxDatagramSize
+}
 
-func (b *brutalSender) OnPacketSent(time.Time, protocol.ByteCount, protocol.PacketNumber, protocol.ByteCount, bool) {
+func (b *brutalSender) OnPacketSent(t time.Time, _ protocol.ByteCount, _ protocol.PacketNumber, size protocol.ByteCount, _ bool) {
+	b.pacer.SentPacket(t, size)
 }
 
 func (b *brutalSender) CanSend(bytesInFlight protocol.ByteCount) bool {
@@ -90,6 +96,7 @@ func (b *brutalSender) OnRetransmissionTimeout(bool) {}
 func (b *brutalSender) SetMaxDatagramSize(s protocol.ByteCount) {
 	if s > 0 {
 		b.maxDatagramSize = s
+		b.pacer.SetMaxDatagramSize(s)
 	}
 }
 
