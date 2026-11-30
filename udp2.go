@@ -179,7 +179,6 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 
 func (u *u2conn) setup() {
 	u.maxRate = u.rate * 8
-	u.rate = u.rate
 }
 
 func (u *u2conn) pump() {
