@@ -161,7 +161,7 @@ func (s *Shaper) Wrap(f []byte) []byte {
 	if len(s.sizes) > 0 {
 		target := sampleSize(s.sizes)
 		if c := s.FrameChunk(); c > 1024 {
-			target = c + 12
+			target = c + 23
 		}
 		if target > len(f)+32 {
 			pad = target - len(f)
