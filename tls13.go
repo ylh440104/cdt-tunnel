@@ -222,8 +222,9 @@ func (t *tls13Conn) writeRecord(typ byte, payload []byte) error {
 	inner := append(append([]byte{}, payload...), typ)
 	nonce := nonceFor(t.wrIV, t.wrS)
 	t.wrS++
-	ct := t.wrAE.Seal(nil, nonce, inner, nil)
-	hdr := []byte{tlsRecAppData, 3, 3, byte(len(ct) >> 8), byte(len(ct))}
+	clen := len(inner) + 16
+	hdr := []byte{tlsRecAppData, 3, 3, byte(clen >> 8), byte(clen)}
+	ct := t.wrAE.Seal(nil, nonce, inner, hdr)
 	buf := append(hdr, ct...)
 	_, err := t.c.Write(buf)
 	return err
@@ -253,7 +254,7 @@ func (t *tls13Conn) readRecord() (byte, []byte, error) {
 	if hdr[0] == tlsRecAppData && t.readAE != nil {
 		nonce := nonceFor(t.readIV, t.readS)
 		t.readS++
-		pt, err := t.readAE.Open(nil, nonce, body, nil)
+		pt, err := t.readAE.Open(nil, nonce, body, hdr[:])
 		if err != nil {
 			return 0, nil, err
 		}
