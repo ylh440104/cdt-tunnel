@@ -71,7 +71,7 @@ func TestSIDRandomNeverValid(t *testing.T) {
 }
 
 func TestEnvelopeHidesSize(t *testing.T) {
-	sh := &Shaper{Profile: "video"}
+	sh := &Shaper{PadMin: 64, PadMax: 512}
 	f := encodeFrame(frame{typ: tData, sid: 1, pay: make([]byte, 64)})
 	sizes := make(map[int]bool)
 	for i := 0; i < 200; i++ {
