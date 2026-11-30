@@ -2,388 +2,341 @@ package cdt
 
 import (
 	"archive/zip"
-	"bufio"
 	"context"
+	"crypto/sha256"
+	"encoding/csv"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
+
+	"golang.org/x/net/publicsuffix"
 )
 
 const (
-	sniSourceUmbrella = "https://s3-us-west-1.amazonaws.com/umbrella-static/top-1m.csv.zip"
-	sniSourceTranco   = "https://tranco-list.eu/top-1m.csv.zip"
-	sniScanLines      = 200000
-	sniCacheTTL       = 7 * 24 * time.Hour
+	DefaultSNISource      = "https://tranco-list.eu/top-1m.csv.zip"
+	DefaultSNICheckSource = "https://s3-us-west-1.amazonaws.com/umbrella-static/top-1m.csv.zip"
+	sniCacheTTL           = 7 * 24 * time.Hour
+	sniArchiveLimit       = 16 << 20
+	sniExpandedLimit      = 64 << 20
+	sniRankRows           = 200000
 )
 
-type sniCache struct {
-	Source    string    `json:"source"`
-	FetchedAt time.Time `json:"fetched_at"`
-	Domains   []string  `json:"domains"`
+type SNIDiscoveryOptions struct {
+	Source      string
+	CheckSource string
+	ALPN        string
+	Limit       int
+	Concurrency int
+	ProbeBudget time.Duration
+	CacheDir    string
+	Refresh     bool
 }
 
-var multiSuffix = map[string]bool{
-	"com.cn": true, "net.cn": true, "org.cn": true, "gov.cn": true, "edu.cn": true,
-	"co.uk": true, "org.uk": true, "co.jp": true, "com.hk": true, "com.tw": true,
-	"com.au": true, "co.kr": true, "com.sg": true,
+type SNIDiscoveryResult struct {
+	Version    int       `json:"version"`
+	Sources    []string  `json:"sources"`
+	ALPN       string    `json:"alpn"`
+	Verified   bool      `json:"verified"`
+	Candidates int       `json:"candidates"`
+	Domains    []string  `json:"domains"`
+	FetchedAt  time.Time `json:"fetched_at"`
+	FromCache  bool      `json:"from_cache"`
 }
 
-func registrable(host string) (string, string) {
-	host = lowerTrim(host)
-	if host == "" {
-		return "", ""
+func normalizeDiscoveryOptions(opts SNIDiscoveryOptions) (SNIDiscoveryOptions, error) {
+	if opts.Source == "" {
+		opts.Source = DefaultSNISource
 	}
-	parts := strings.Split(host, ".")
-	if len(parts) < 2 {
-		return host, ""
+	if opts.CheckSource == "" {
+		opts.CheckSource = DefaultSNICheckSource
 	}
-	n := 2
-	if len(parts) >= 3 {
-		last2 := parts[len(parts)-2] + "." + parts[len(parts)-1]
-		if multiSuffix[last2] {
-			n = 3
+	for _, source := range []string{opts.Source, opts.CheckSource} {
+		u, err := url.Parse(source)
+		if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil {
+			return opts, errors.New("SNI rank source must be an HTTPS URL without credentials")
 		}
 	}
-	if len(parts) < n {
-		return host, ""
+	if opts.Source == opts.CheckSource {
+		return opts, errors.New("SNI rank sources must differ")
 	}
-	base := strings.Join(parts[len(parts)-n:], ".")
-	return base, host
+	if opts.ALPN != "" && opts.ALPN != "h2" && opts.ALPN != "http/1.1" && opts.ALPN != "h3" {
+		return opts, errors.New("unsupported SNI probe ALPN")
+	}
+	if opts.Limit <= 0 {
+		opts.Limit = 120
+	}
+	if opts.Limit > 256 {
+		return opts, errors.New("SNI candidate limit exceeds 256")
+	}
+	if opts.Concurrency <= 0 {
+		opts.Concurrency = 4
+	}
+	if opts.ProbeBudget <= 0 {
+		opts.ProbeBudget = 20 * time.Second
+	}
+	if opts.CacheDir == "" {
+		dir, err := os.UserCacheDir()
+		if err != nil {
+			return opts, err
+		}
+		opts.CacheDir = filepath.Join(dir, "cdt")
+	}
+	return opts, nil
 }
 
-func parseRankCSV(r *bufio.Scanner, out map[string]*sniCandidate) {
-	for r.Scan() {
-		line := r.Text()
-		i := strings.IndexByte(line, ',')
-		if i <= 0 || i+1 >= len(line) {
-			continue
-		}
-		var rank int
-		for _, ch := range line[:i] {
-			if ch < '0' || ch > '9' {
-				rank = 0
-				break
-			}
-			rank = rank*10 + int(ch-'0')
-		}
-		if rank == 0 {
-			continue
-		}
-		host := lowerTrim(line[i+1:])
-		base, _ := registrable(host)
-		if base == "" {
-			continue
-		}
-		c, ok := out[base]
-		if !ok {
-			c = &sniCandidate{base: base, best: rank}
-			out[base] = c
-		}
-		if rank < c.best {
-			c.best = rank
-		}
-		c.count++
-		if strings.HasPrefix(host, "www.") && c.www == "" {
-			c.www = host
-		}
-		if len(c.hosts) < 4 {
-			c.hosts = append(c.hosts, host)
-		}
-	}
-}
-
-func downloadZipCSV(ctx context.Context, url string, maxLines int) ([][2]string, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
-	if err != nil {
-		return nil, err
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, errors.New("status " + resp.Status)
-	}
-	tmp, err := os.CreateTemp("", "sni-rank-*.zip")
-	if err != nil {
-		return nil, err
-	}
-	defer os.Remove(tmp.Name())
-	if _, err := tmp.ReadFrom(resp.Body); err != nil {
-		tmp.Close()
-		return nil, err
-	}
-	tmp.Close()
-	zr, err := zip.OpenReader(tmp.Name())
-	if err != nil {
-		return nil, err
-	}
-	defer zr.Close()
-	if len(zr.File) == 0 {
-		return nil, errors.New("empty archive")
-	}
-	rc, err := zr.File[0].Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
-	rows := make([][2]string, 0, maxLines)
-	sc := bufio.NewScanner(rc)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	for sc.Scan() {
-		if len(rows) >= maxLines {
+func parseSNIRanks(r io.Reader, maxRows int) (map[string]int, error) {
+	out := make(map[string]int)
+	reader := csv.NewReader(r)
+	reader.FieldsPerRecord = 2
+	for n := 0; n < maxRows; n++ {
+		row, err := reader.Read()
+		if err == io.EOF {
 			break
 		}
-		line := sc.Text()
-		i := strings.IndexByte(line, ',')
-		if i <= 0 || i+1 >= len(line) {
+		if err != nil {
+			return nil, err
+		}
+		rank, err := strconv.Atoi(strings.TrimSpace(row[0]))
+		host := normalizeSNI(row[1])
+		if err != nil || rank <= 0 || host == "" {
 			continue
 		}
-		rows = append(rows, [2]string{line[:i], lowerTrim(line[i+1:])})
+		if old, ok := out[host]; !ok || rank < old {
+			out[host] = rank
+		}
 	}
-	return rows, sc.Err()
-}
-
-func DownloadTranco(ctx context.Context) (map[string]int, error) {
-	rows, err := downloadZipCSV(ctx, sniSourceTranco, sniScanLines)
-	if err != nil {
-		return nil, err
-	}
-	out := make(map[string]int, len(rows))
-	for _, r := range rows {
-		rank := 0
-		ok := true
-		for _, ch := range r[0] {
-			if ch < '0' || ch > '9' {
-				ok = false
-				break
-			}
-			rank = rank*10 + int(ch-'0')
-		}
-		if !ok || rank == 0 {
-			continue
-		}
-		if _, seen := out[r[1]]; !seen {
-			out[r[1]] = rank
-		}
+	if len(out) == 0 {
+		return nil, errors.New("rank source has no valid hostnames")
 	}
 	return out, nil
 }
 
-type sniCandidate struct {
-	base  string
-	best  int
-	count int
-	www   string
-	hosts []string
-}
-
-func DownloadRank(ctx context.Context) (map[string]*sniCandidate, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, sniSourceUmbrella, nil)
+func fetchSNIRanks(ctx context.Context, source string) (map[string]int, error) {
+	client := &http.Client{
+		Timeout: 45 * time.Second,
+		CheckRedirect: func(req *http.Request, via []*http.Request) error {
+			if len(via) >= 5 || req.URL.Scheme != "https" || req.URL.User != nil {
+				return errors.New("invalid rank source redirect")
+			}
+			return nil
+		},
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, source, nil)
 	if err != nil {
 		return nil, err
 	}
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := client.Do(req)
 	if err != nil {
 		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode != 200 {
-		return nil, errors.New("rank source status " + resp.Status)
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("rank source returned %s", resp.Status)
 	}
-	tmp, err := os.CreateTemp("", "sni-rank-*.zip")
+	if resp.ContentLength > sniArchiveLimit {
+		return nil, errors.New("rank archive exceeds download limit")
+	}
+	tmp, err := os.CreateTemp("", "cdt-rank-*.zip")
 	if err != nil {
 		return nil, err
 	}
 	defer os.Remove(tmp.Name())
-	if _, err := tmp.ReadFrom(resp.Body); err != nil {
-		tmp.Close()
-		return nil, err
+	n, copyErr := io.Copy(tmp, io.LimitReader(resp.Body, sniArchiveLimit+1))
+	closeErr := tmp.Close()
+	if copyErr != nil {
+		return nil, copyErr
 	}
-	tmp.Close()
-
+	if closeErr != nil {
+		return nil, closeErr
+	}
+	if n > sniArchiveLimit {
+		return nil, errors.New("rank archive exceeds download limit")
+	}
 	zr, err := zip.OpenReader(tmp.Name())
 	if err != nil {
 		return nil, err
 	}
 	defer zr.Close()
-	if len(zr.File) == 0 {
-		return nil, errors.New("empty rank archive")
+	for _, file := range zr.File {
+		if file.FileInfo().IsDir() || !strings.HasSuffix(strings.ToLower(file.Name), ".csv") {
+			continue
+		}
+		if file.UncompressedSize64 > sniExpandedLimit {
+			return nil, errors.New("rank CSV exceeds decompressed size limit")
+		}
+		r, err := file.Open()
+		if err != nil {
+			return nil, err
+		}
+		defer r.Close()
+		return parseSNIRanks(io.LimitReader(r, sniExpandedLimit), sniRankRows)
 	}
-	rc, err := zr.File[0].Open()
-	if err != nil {
-		return nil, err
-	}
-	defer rc.Close()
+	return nil, errors.New("rank archive contains no CSV")
+}
 
-	out := map[string]*sniCandidate{}
-	sc := bufio.NewScanner(rc)
-	sc.Buffer(make([]byte, 1<<20), 1<<20)
-	n := 0
-	for sc.Scan() {
-		n++
-		if n > sniScanLines {
+func intersectSNIRanks(primary, secondary map[string]int, limit int) []string {
+	var hosts []string
+	for host := range primary {
+		if _, ok := secondary[host]; ok && normalizeSNI(host) == host {
+			hosts = append(hosts, host)
+		}
+	}
+	sort.Slice(hosts, func(i, j int) bool {
+		if primary[hosts[i]] == primary[hosts[j]] {
+			return hosts[i] < hosts[j]
+		}
+		return primary[hosts[i]] < primary[hosts[j]]
+	})
+	seen := make(map[string]bool)
+	var out []string
+	for _, host := range hosts {
+		base, err := publicsuffix.EffectiveTLDPlusOne(host)
+		if err != nil || seen[base] {
+			continue
+		}
+		seen[base] = true
+		out = append(out, host)
+		if limit > 0 && len(out) >= limit {
 			break
 		}
-		line := sc.Text()
-		i := strings.IndexByte(line, ',')
-		if i <= 0 || i+1 >= len(line) {
-			continue
-		}
-		rank := 0
-		okNum := true
-		for _, ch := range line[:i] {
-			if ch < '0' || ch > '9' {
-				okNum = false
-				break
-			}
-			rank = rank*10 + int(ch-'0')
-		}
-		if !okNum || rank == 0 {
-			continue
-		}
-		host := lowerTrim(line[i+1:])
-		base, _ := registrable(host)
-		if base == "" {
-			continue
-		}
-		c, ok := out[base]
-		if !ok {
-			c = &sniCandidate{base: base, best: rank}
-			out[base] = c
-		}
-		if rank < c.best {
-			c.best = rank
-		}
-		c.count++
-		if strings.HasPrefix(host, "www.") && c.www == "" {
-			c.www = host
-		}
-		if len(c.hosts) < 4 {
-			c.hosts = append(c.hosts, host)
-		}
-	}
-	return out, sc.Err()
-}
-
-type ScoredSNI struct {
-	Domain string `json:"domain"`
-	Base   string `json:"base"`
-	Rank   int    `json:"rank"`
-	Count  int    `json:"count"`
-}
-
-func RankCandidates(cands map[string]*sniCandidate, limit int) []ScoredSNI {
-	var out []ScoredSNI
-	for _, c := range cands {
-		if c.best > 5000 && c.count < 3 {
-			continue
-		}
-		host := c.www
-		if host == "" {
-			host = "www." + c.base
-		}
-		out = append(out, ScoredSNI{Domain: host, Base: c.base, Rank: c.best, Count: c.count})
-	}
-	sort.Slice(out, func(i, j int) bool { return out[i].Rank < out[j].Rank })
-	if limit > 0 && len(out) > limit {
-		out = out[:limit]
 	}
 	return out
 }
 
-func sniCachePath() string {
-	dir, err := os.UserCacheDir()
-	if err != nil || dir == "" {
-		dir = os.TempDir()
-	}
-	return filepath.Join(dir, "cdt-sni-pool.json")
+func discoveryCachePath(opts SNIDiscoveryOptions) string {
+	key := fmt.Sprintf("v2\n%s\n%s\n%s\n%d", opts.Source, opts.CheckSource, opts.ALPN, opts.Limit)
+	sum := sha256.Sum256([]byte(key))
+	return filepath.Join(opts.CacheDir, "sni-v2-"+hex.EncodeToString(sum[:12])+".json")
 }
 
-func LoadSNICache() ([]string, time.Time, bool) {
-	b, err := os.ReadFile(sniCachePath())
-	if err != nil {
-		return nil, time.Time{}, false
+func loadDiscoveryCache(opts SNIDiscoveryOptions) (*SNIDiscoveryResult, bool) {
+	b, err := os.ReadFile(discoveryCachePath(opts))
+	if err != nil || len(b) > 1<<20 {
+		return nil, false
 	}
-	var c sniCache
-	if err := json.Unmarshal(b, &c); err != nil || len(c.Domains) == 0 {
-		return nil, time.Time{}, false
+	var result SNIDiscoveryResult
+	if json.Unmarshal(b, &result) != nil || result.Version != 2 || !result.Verified || result.ALPN != opts.ALPN {
+		return nil, false
 	}
-	return c.Domains, c.FetchedAt, true
+	if len(result.Sources) != 2 || result.Sources[0] != opts.Source || result.Sources[1] != opts.CheckSource {
+		return nil, false
+	}
+	age := time.Since(result.FetchedAt)
+	if age < -5*time.Minute || age >= sniCacheTTL || len(result.Domains) == 0 || len(result.Domains) > opts.Limit {
+		return nil, false
+	}
+	domains := MergeSNI(result.Domains)
+	if len(domains) != len(result.Domains) {
+		return nil, false
+	}
+	for i := range domains {
+		if domains[i] != result.Domains[i] {
+			return nil, false
+		}
+	}
+	result.FromCache = true
+	return &result, true
 }
 
-func SaveSNICache(domains []string) error {
-	c := sniCache{Source: sniSourceUmbrella, FetchedAt: time.Now(), Domains: domains}
-	b, err := json.Marshal(c)
+func saveDiscoveryCache(opts SNIDiscoveryOptions, result *SNIDiscoveryResult) error {
+	if err := os.MkdirAll(opts.CacheDir, 0700); err != nil {
+		return err
+	}
+	b, err := json.MarshalIndent(result, "", "  ")
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(sniCachePath(), b, 0o600)
+	tmp, err := os.CreateTemp(opts.CacheDir, ".sni-*.tmp")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(b)
+	closeErr := tmp.Close()
+	if writeErr != nil {
+		return writeErr
+	}
+	if closeErr != nil {
+		return closeErr
+	}
+	return os.Rename(tmp.Name(), discoveryCachePath(opts))
 }
 
-func DiscoverSNI(ctx context.Context, probe bool, alpn string, conc int, budget time.Duration) ([]string, error) {
-	cands, err := DownloadRank(ctx)
+func DiscoverSNIPool(ctx context.Context, opts SNIDiscoveryOptions) (*SNIDiscoveryResult, error) {
+	return discoverSNIPoolWith(ctx, opts, fetchSNIRanks, ProbeSNIContext)
+}
+
+func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch func(context.Context, string) (map[string]int, error), probe func(context.Context, []string, string, int) []string) (*SNIDiscoveryResult, error) {
+	opts, err := normalizeDiscoveryOptions(opts)
 	if err != nil {
 		return nil, err
 	}
-	tranco, terr := DownloadTranco(ctx)
-	scored := RankCandidates(cands, 0)
-	if terr == nil && len(tranco) > 0 {
-		trusted := make([]ScoredSNI, 0, len(scored))
-		for _, s := range scored {
-			r, ok := tranco[s.Base]
-			if !ok || r > 50000 {
-				continue
-			}
-			if s.Count < 2 {
-				continue
-			}
-			s.Rank = r
-			trusted = append(trusted, s)
+	if !opts.Refresh {
+		if result, ok := loadDiscoveryCache(opts); ok {
+			return result, nil
 		}
-		sort.Slice(trusted, func(i, j int) bool { return trusted[i].Rank < trusted[j].Rank })
-		scored = trusted
 	}
-	if len(scored) > 120 {
-		scored = scored[:120]
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	type ranksResult struct {
+		index int
+		ranks map[string]int
+		err   error
 	}
-	domains := make([]string, 0, len(scored))
-	for _, s := range scored {
-		domains = append(domains, s.Domain)
+	results := make(chan ranksResult, 2)
+	sources := []string{opts.Source, opts.CheckSource}
+	for index, source := range sources {
+		go func(index int, source string) {
+			ranks, err := fetch(ctx, source)
+			results <- ranksResult{index: index, ranks: ranks, err: err}
+		}(index, source)
 	}
-	if probe && len(domains) > 0 {
-		alive := ProbeSNI(domains, alpn, budget, conc)
-		if len(alive) > 0 {
-			domains = alive
+	var ranks [2]map[string]int
+	for i := 0; i < 2; i++ {
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case result := <-results:
+			if result.err != nil {
+				return nil, fmt.Errorf("SNI source %d: %w", result.index+1, result.err)
+			}
+			ranks[result.index] = result.ranks
 		}
+	}
+	candidates := intersectSNIRanks(ranks[0], ranks[1], opts.Limit)
+	if len(candidates) == 0 {
+		return nil, errors.New("no exact hostname intersection between SNI sources")
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, opts.ProbeBudget)
+	domains := probe(probeCtx, candidates, opts.ALPN, opts.Concurrency)
+	probeCancel()
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
 	}
 	if len(domains) == 0 {
-		return nil, errors.New("no sni discovered")
+		return nil, errors.New("no SNI candidates passed certificate and protocol validation")
 	}
-	_ = SaveSNICache(domains)
-	return domains, nil
-}
-
-func DiscoveredSNI(secret, alpn string, refresh bool, probe bool) []string {
-	if !refresh {
-		if d, at, ok := LoadSNICache(); ok && time.Since(at) < sniCacheTTL {
-			return d
-		}
+	result := &SNIDiscoveryResult{
+		Version:    2,
+		Sources:    sources,
+		ALPN:       opts.ALPN,
+		Verified:   true,
+		Candidates: len(candidates),
+		Domains:    domains,
+		FetchedAt:  time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)),
 	}
-	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
-	defer cancel()
-	d, err := DiscoverSNI(ctx, probe, alpn, 8, 20*time.Second)
-	if err != nil || len(d) == 0 {
-		if cached, _, ok := LoadSNICache(); ok {
-			return cached
-		}
-		return BuiltinSNI
+	if err := saveDiscoveryCache(opts, result); err != nil {
+		return nil, fmt.Errorf("save SNI cache: %w", err)
 	}
-	return d
+	return result, nil
 }

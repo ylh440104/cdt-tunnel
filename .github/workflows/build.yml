@@ -19,7 +19,14 @@ jobs:
       - name: test
         run: |
           set -o pipefail
-          CDT_UDP2=1 go test -count=1 -v ./... 2>&1 | grep -E "UDP2 loopback|QUIC loopback|quic_bench|udp2_test|^---|^ok|^FAIL"
+          CDT_UDP2=1 go test -timeout 3m -count=1 -v ./... 2>&1 | tee test-results.log
+      - name: SNI race tests
+        run: go test -race -timeout 60s -count=1 -run '^TestSNI' .
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: cdt-test-results
+          path: test-results.log
       - name: build arm64
         env:
           GOOS: linux

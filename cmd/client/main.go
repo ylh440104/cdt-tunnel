@@ -1,6 +1,8 @@
 package main
 
 import (
+	"context"
+	"encoding/json"
 	"flag"
 	"log"
 	"net"
@@ -16,7 +18,14 @@ func main() {
 	server := flag.String("server", "", "")
 	sni := flag.String("sni", "", "")
 	sniPool := flag.String("sni-pool", "", "")
-	sniRefresh := flag.Bool("sni-refresh", false, "")
+	sniRefresh := flag.Bool("sni-refresh", false, "refresh validated online candidates")
+	sniSource := flag.String("sni-source", cdt.DefaultSNISource, "primary HTTPS rank archive")
+	sniCheckSource := flag.String("sni-check-source", cdt.DefaultSNICheckSource, "secondary HTTPS rank archive")
+	sniALPN := flag.String("sni-probe-alpn", "auto", "auto, h2, h3, http/1.1 or tls")
+	sniCache := flag.String("sni-cache-dir", "", "validated candidate cache directory")
+	sniLimit := flag.Int("sni-limit", 120, "maximum online candidates")
+	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
+	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "flv", "")
 	flvPath := flag.String("flv-path", "", "")
@@ -45,6 +54,38 @@ func main() {
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
 
+	probeALPN := *sniALPN
+	if probeALPN == "auto" {
+		probeALPN = "http/1.1"
+		if *transport == "h2" {
+			probeALPN = "h2"
+		} else if *transport == "quic" {
+			probeALPN = "h3"
+		}
+	} else if probeALPN == "tls" {
+		probeALPN = ""
+	}
+	discover := func() (*cdt.SNIDiscoveryResult, error) {
+		ctx, cancel := context.WithTimeout(context.Background(), *sniTimeout)
+		defer cancel()
+		return cdt.DiscoverSNIPool(ctx, cdt.SNIDiscoveryOptions{
+			Source: *sniSource, CheckSource: *sniCheckSource, ALPN: probeALPN,
+			Limit: *sniLimit, CacheDir: *sniCache, Refresh: *sniRefresh,
+		})
+	}
+	if *sniList {
+		result, err := discover()
+		if err != nil {
+			log.Fatal("cdt: SNI discovery: ", err)
+		}
+		encoder := json.NewEncoder(os.Stdout)
+		encoder.SetIndent("", "  ")
+		if err := encoder.Encode(result); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+
 	if *secretFile != "" {
 		if b, err := os.ReadFile(*secretFile); err == nil {
 			*secret = strings.TrimSpace(string(b))
@@ -60,22 +101,22 @@ func main() {
 	}
 
 	secBytes := []byte(*secret)
-	if *sni == "discover" {
-		pool := cdt.DiscoveredSNI(*secret, "", *sniRefresh, true)
-		*sni = cdt.PickSNI(*secret, "", pool)
-		log.Printf("cdt: sni discovered(%d) -> %s", len(pool), *sni)
-	} else if *sni == "" || *sni == "auto" || *sni == "random" {
-		*sni = cdt.PickSNI(*secret, "", cdt.BuiltinSNI)
-		log.Printf("cdt: sni derived -> %s", *sni)
-	} else if *sni == "probe" {
-		alive := cdt.ProbeSNI(cdt.BuiltinSNI, "", 6*time.Second, 16)
-		if len(alive) > 0 {
-			*sni = cdt.PickSNI(*secret, "", alive)
-			log.Printf("cdt: sni probed(%d alive) -> %s", len(alive), *sni)
-		} else {
-			*sni = cdt.PickSNI(*secret, "", cdt.BuiltinSNI)
-			log.Printf("cdt: sni probe failed, fallback -> %s", *sni)
+	switch *sni {
+	case "discover", "auto", "probe", "random":
+		result, err := discover()
+		if err != nil {
+			log.Fatal("cdt: SNI discovery: ", err)
 		}
+		if *sni == "random" {
+			*sni, err = cdt.RandomSNI(result.Domains)
+			if err != nil {
+				log.Fatal(err)
+			}
+		} else {
+			*sni = cdt.PickSNI(*secret, probeALPN, result.Domains)
+		}
+		log.Printf("cdt: SNI candidates=%d verified=%d cached=%t selected=%s", result.Candidates, len(result.Domains), result.FromCache, *sni)
+		log.Println("cdt: candidate validation does not verify this server's certificate or SNI allowlist")
 	}
 	if *path == "" {
 		*path = cdt.DeriveWSPath(secBytes)

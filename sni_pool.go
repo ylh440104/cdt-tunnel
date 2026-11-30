@@ -3,177 +3,215 @@ package cdt
 import (
 	"context"
 	"crypto/hmac"
+	"crypto/rand"
 	"crypto/sha256"
 	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"math/big"
 	"net"
+	"net/netip"
 	"sort"
 	"strings"
 	"sync"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
+	"golang.org/x/net/publicsuffix"
 )
 
-var BuiltinSNI = MergeSNI([]string{
-	"www.qq.com", "qq.com", "www.tencent.com", "tencent.com", "mp.weixin.qq.com",
-	"www.wechat.com", "game.qq.com", "www.qqmail.com", "www.weixin.qq.com", "mail.qq.com",
-
-	"www.taobao.com", "taobao.com", "www.tmall.com", "www.alipay.com", "www.alibaba.com",
-	"www.aliyun.com", "www.1688.com", "www.fliggy.com", "www.dingtalk.com", "www.youku.com",
-	"www.goofish.com", "2.taobao.com", "www.aliExpress.com",
-
-	"www.jd.com", "jd.com", "www.jdpay.com", "www.jingdong.com",
-
-	"www.pinduoduo.com", "pinduoduo.com", "yangkeduo.com", "www.yangkeduo.com",
-
-	"www.douyin.com", "www.toutiao.com", "www.ixigua.com", "www.feishu.cn",
-	"www.bytedance.com", "www.tiktok.com", "www.capcut.com",
-
-	"www.kuaishou.com", "kuaishou.com", "www.kuaishouzt.com",
-
-	"weibo.com", "www.weibo.com", "m.weibo.cn", "www.sina.com.cn", "www.sina.com",
-
-	"www.baidu.com", "baidu.com", "tieba.baidu.com", "www.iqiyi.com", "www.baidupan.com",
-
-	"www.163.com", "www.126.com", "www.netease.com", "game.163.com", "www.lofter.com",
-
-	"www.bilibili.com", "bilibili.com", "api.bilibili.com", "www.hdslb.com",
-
-	"www.douyu.com", "douyu.com", "www.huya.com", "www.zhanqi.tv",
-
-	"www.zhihu.com", "zhuanlan.zhihu.com", "www.douban.com",
-
-	"www.meituan.com", "www.dianping.com", "www.maoyan.com", "www.xiaohongshu.com",
-
-	"www.didiglobal.com", "www.ctrip.com", "www.qunar.com", "www.58.com",
-	"www.ganji.com", "www.anjuke.com", "www.lianjia.com",
-
-	"www.sohu.com", "www.ifeng.com", "www.mgtv.com", "www.migu.cn",
-	"www.cctv.com", "www.chinadaily.com.cn",
-
-	"www.ximalaya.com", "www.qingting.fm", "www.zhangyu.tv",
-	"www.duowan.com", "www.17173.com", "www.gamersky.com",
-	"www.3dmgame.com", "www.autohome.com.cn", "www.pcauto.com.cn",
-
-	"www.jianshu.com", "www.csdn.net", "www.cnblogs.com", "www.oschina.net",
-	"www.gitee.com", "www.ucloud.cn", "www.qcloud.com",
-})
-
-var BuiltinSNIWorld = []string{
-	"www.google.com", "www.youtube.com", "www.cloudflare.com", "www.apple.com",
-	"www.microsoft.com", "www.amazon.com", "www.wikipedia.org", "www.github.com",
-	"www.netflix.com", "www.instagram.com", "www.twitter.com", "www.reddit.com",
-}
-
-func sniSeed(secret string, alpn string) []byte {
-	m := hmac.New(sha256.New, []byte(secret))
-	m.Write([]byte("cdt-sni-v1|" + alpn))
-	return m.Sum(nil)
+func normalizeSNI(host string) string {
+	host = strings.TrimSuffix(strings.ToLower(strings.TrimSpace(host)), ".")
+	if len(host) > 253 || net.ParseIP(host) != nil || !strings.Contains(host, ".") {
+		return ""
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return ""
+		}
+		for _, c := range label {
+			if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '-') {
+				return ""
+			}
+		}
+	}
+	if _, err := publicsuffix.EffectiveTLDPlusOne(host); err != nil {
+		return ""
+	}
+	return host
 }
 
 func SNIIndex(secret, alpn string, size int) int {
 	if size <= 0 {
 		return 0
 	}
-	b := sniSeed(secret, alpn)
-	n := int(b[0])<<8 | int(b[1])
-	return n % size
+	m := hmac.New(sha256.New, []byte(secret))
+	m.Write([]byte("cdt-sni-v2|" + alpn))
+	return int(binary.BigEndian.Uint64(m.Sum(nil)[:8]) % uint64(size))
 }
 
 func PickSNI(secret, alpn string, pool []string) string {
 	if len(pool) == 0 {
-		pool = BuiltinSNI
+		return ""
 	}
 	return pool[SNIIndex(secret, alpn, len(pool))]
 }
 
+func RandomSNI(pool []string) (string, error) {
+	if len(pool) == 0 {
+		return "", errors.New("empty SNI pool")
+	}
+	index, err := rand.Int(rand.Reader, big.NewInt(int64(len(pool))))
+	if err != nil {
+		return "", err
+	}
+	return pool[index.Int64()], nil
+}
+
 func MergeSNI(groups ...[]string) []string {
-	seen := map[string]bool{}
+	seen := make(map[string]bool)
 	var out []string
-	for _, g := range groups {
-		for _, d := range g {
-			d = lowerTrim(d)
-			if d == "" || seen[d] {
-				continue
+	for _, group := range groups {
+		for _, domain := range group {
+			domain = normalizeSNI(domain)
+			if domain != "" && !seen[domain] {
+				seen[domain] = true
+				out = append(out, domain)
 			}
-			seen[d] = true
-			out = append(out, d)
 		}
 	}
 	return out
 }
 
-func ProbeSNI(domains []string, alpn string, budget time.Duration, conc int) []string {
-	if conc <= 0 {
-		conc = 8
+func ProbeSNI(domains []string, alpn string, budget time.Duration, concurrency int) []string {
+	ctx, cancel := context.WithTimeout(context.Background(), budget)
+	defer cancel()
+	return ProbeSNIContext(ctx, domains, alpn, concurrency)
+}
+
+func ProbeSNIContext(ctx context.Context, domains []string, alpn string, concurrency int) []string {
+	return probeSNIWith(ctx, domains, alpn, concurrency, probeSNIDomain)
+}
+
+func probeSNIWith(ctx context.Context, domains []string, alpn string, concurrency int, check func(context.Context, string, string) bool) []string {
+	domains = MergeSNI(domains)
+	if concurrency <= 0 {
+		concurrency = 4
 	}
-	deadline := time.Now().Add(budget)
-	var mu sync.Mutex
-	alive := make([]string, 0, len(domains))
-	sem := make(chan struct{}, conc)
+	if concurrency > 8 {
+		concurrency = 8
+	}
+	jobs := make(chan string)
 	var wg sync.WaitGroup
-	dial := &net.Dialer{Timeout: 4 * time.Second}
-	for _, dom := range domains {
+	var mu sync.Mutex
+	var alive []string
+	for i := 0; i < concurrency; i++ {
 		wg.Add(1)
-		go func(dom string) {
+		go func() {
 			defer wg.Done()
-			if time.Now().After(deadline) {
-				return
-			}
-			sem <- struct{}{}
-			defer func() { <-sem }()
-			if alpn == "h3" {
-				if probeH3(dom, 4*time.Second) {
+			for domain := range jobs {
+				if ctx.Err() != nil {
+					return
+				}
+				attempt, cancel := context.WithTimeout(ctx, 4*time.Second)
+				ok := check(attempt, domain, alpn)
+				cancel()
+				if ok {
 					mu.Lock()
-					alive = append(alive, dom)
+					alive = append(alive, domain)
 					mu.Unlock()
 				}
-				return
 			}
-			cfg := &tls.Config{
-				ServerName:         dom,
-				MinVersion:         tls.VersionTLS12,
-				InsecureSkipVerify: true,
-			}
-			if alpn != "" {
-				cfg.NextProtos = []string{alpn}
-			}
-			c, err := tls.DialWithDialer(dial, "tcp", dom+":443", cfg)
-			if err != nil {
-				return
-			}
-			st := c.ConnectionState()
-			c.Close()
-			if alpn != "" && st.NegotiatedProtocol != alpn {
-				return
-			}
-			mu.Lock()
-			alive = append(alive, dom)
-			mu.Unlock()
-		}(dom)
+		}()
 	}
+feed:
+	for _, domain := range domains {
+		select {
+		case <-ctx.Done():
+			break feed
+		case jobs <- domain:
+		}
+	}
+	close(jobs)
 	wg.Wait()
 	sort.Strings(alive)
 	return alive
 }
 
-func lowerTrim(s string) string {
-	return strings.ToLower(strings.TrimSpace(s))
+func publicSNIAddress(addr netip.Addr) bool {
+	addr = addr.Unmap()
+	if !addr.IsGlobalUnicast() || addr.IsPrivate() || addr.IsLoopback() || addr.IsLinkLocalUnicast() {
+		return false
+	}
+	for _, cidr := range []string{"0.0.0.0/8", "100.64.0.0/10", "192.0.0.0/24", "192.0.2.0/24", "198.18.0.0/15", "198.51.100.0/24", "203.0.113.0/24", "240.0.0.0/4", "2001:db8::/32"} {
+		if netip.MustParsePrefix(cidr).Contains(addr) {
+			return false
+		}
+	}
+	return true
 }
 
-func probeH3(dom string, timeout time.Duration) bool {
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	defer cancel()
-	cfg := &tls.Config{
-		ServerName:         dom,
-		MinVersion:         tls.VersionTLS13,
-		NextProtos:         []string{"h3"},
-		InsecureSkipVerify: true,
+func sniAddresses(ctx context.Context, domain string) ([]netip.Addr, error) {
+	addrs, err := net.DefaultResolver.LookupNetIP(ctx, "ip", domain)
+	if err != nil {
+		return nil, err
 	}
-	c, err := quic.DialAddr(ctx, dom+":443", cfg, &quic.Config{HandshakeIdleTimeout: timeout})
+	if len(addrs) == 0 {
+		return nil, errors.New("no addresses")
+	}
+	for _, addr := range addrs {
+		if !publicSNIAddress(addr) {
+			return nil, errors.New("non-public address in DNS response")
+		}
+	}
+	sort.SliceStable(addrs, func(i, j int) bool { return addrs[i].Is4() && !addrs[j].Is4() })
+	return addrs, nil
+}
+
+func probeSNIDomain(ctx context.Context, domain, alpn string) bool {
+	if alpn != "" && alpn != "h2" && alpn != "http/1.1" && alpn != "h3" {
+		return false
+	}
+	addrs, err := sniAddresses(ctx, domain)
 	if err != nil {
 		return false
 	}
-	c.CloseWithError(0, "probe")
-	return true
+	cfg := &tls.Config{ServerName: domain, MinVersion: tls.VersionTLS12}
+	if alpn != "" {
+		cfg.NextProtos = []string{alpn}
+	}
+	for i, addr := range addrs {
+		if i >= 2 || ctx.Err() != nil {
+			break
+		}
+		target := net.JoinHostPort(addr.String(), "443")
+		attempt, cancel := context.WithTimeout(ctx, 2*time.Second)
+		if alpn == "h3" {
+			cfg.MinVersion = tls.VersionTLS13
+			conn, err := quic.DialAddr(attempt, target, cfg, &quic.Config{HandshakeIdleTimeout: 2 * time.Second})
+			ok := err == nil
+			if ok {
+				ok = conn.ConnectionState().TLS.NegotiatedProtocol == "h3"
+				conn.CloseWithError(0, "")
+			}
+			cancel()
+			if ok {
+				return true
+			}
+			continue
+		}
+		dialer := &tls.Dialer{NetDialer: &net.Dialer{}, Config: cfg}
+		conn, err := dialer.DialContext(attempt, "tcp", target)
+		ok := err == nil
+		if ok {
+			state := conn.(*tls.Conn).ConnectionState()
+			ok = alpn == "" || state.NegotiatedProtocol == alpn
+			conn.Close()
+		}
+		cancel()
+		if ok {
+			return true
+		}
+	}
+	return false
 }
