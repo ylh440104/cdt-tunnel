@@ -4,11 +4,15 @@ import (
 	"encoding/binary"
 	"errors"
 	"fmt"
+	"log"
 	"math/rand"
 	"net"
+	"os"
 	"sync"
 	"time"
 )
+
+var u2statsOn = os.Getenv("CDT_U2STATS") != ""
 
 const (
 	u2Data     = 1
@@ -211,9 +215,11 @@ func (u *u2conn) pump() {
 	tk := time.NewTicker(500 * time.Microsecond)
 	rt := time.NewTicker(20 * time.Millisecond)
 	pr := time.NewTicker(500 * time.Millisecond)
+	st := time.NewTicker(5 * time.Second)
 	defer tk.Stop()
 	defer rt.Stop()
 	defer pr.Stop()
+	defer st.Stop()
 	last := time.Now()
 	var segs [u2Seg + u2Hdr]byte
 	for {
@@ -274,6 +280,13 @@ func (u *u2conn) pump() {
 				}
 			}
 			u.mu.Unlock()
+		case <-st.C:
+			if u2statsOn {
+				u.mu.Lock()
+				log.Printf("u2stats inflight=%d tokens=%.0f srtt=%v acked=%d lost=%d dup=%d hi=%d rate=%.0f queued=%d",
+					len(u.waiting), u.tokens, u.srtt, u.acked, u.lost, u.dupAck, u.hiSack, u.rate, len(u.out)-u.outOff)
+				u.mu.Unlock()
+			}
 		case <-pr.C:
 			u.mu.Lock()
 			u.acked = 0
