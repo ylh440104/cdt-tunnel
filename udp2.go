@@ -22,7 +22,7 @@ const (
 	u2HelloAck = 4
 	u2Hdr      = 21
 	u2Seg      = 1316
-	u2Win      = 256
+	u2Win      = 512
 )
 
 type u2seg struct {
@@ -59,12 +59,14 @@ type u2conn struct {
 	rcvNext uint32
 	rbuf    map[uint32][]byte
 
-	own     bool
-	deliver chan []byte
-	left    []byte
-	closed  chan struct{}
-	once    sync.Once
-	rdl     time.Time
+	own    bool
+	pend   [][]byte
+	pendMu sync.Mutex
+	sig    chan struct{}
+	left   []byte
+	closed chan struct{}
+	once   sync.Once
+	rdl    time.Time
 }
 
 func u2hdr(b []byte, typ byte, id, seq, ack uint32, bits uint64, n int) {
@@ -127,7 +129,7 @@ func (l *u2Listener) loop() {
 				nc := &u2conn{
 					c: l.c, remote: addr, id: id,
 					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
-					deliver: make(chan []byte, 256), closed: make(chan struct{}),
+					sig: make(chan struct{}, 1), closed: make(chan struct{}),
 					rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
 					srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
 				}
@@ -167,7 +169,7 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 	nc := &u2conn{
 		c: c, remote: a, id: id,
 		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
-		deliver: make(chan []byte, 256), closed: make(chan struct{}),
+		sig: make(chan struct{}, 1), closed: make(chan struct{}),
 		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
 		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, own: true,
 	}
@@ -389,11 +391,7 @@ func (u *u2conn) feed(typ byte, b []byte) {
 	}
 	u.rcvMu.Unlock()
 	for _, d := range flush {
-		select {
-		case u.deliver <- d:
-		case <-u.closed:
-			return
-		}
+		u.push(d)
 	}
 	ab := make([]byte, u2Hdr)
 	u2hdr(ab, u2Ack, u.id, u.rcvAck(), 0, u.rcvBits(), 0)
@@ -494,6 +492,27 @@ func (u *u2conn) Stats() string {
 	return fmt.Sprintf("sent=%d wait=%d queued=%d acked=%d lost=%d rate=%.0fB/s rcvNext=%d rbuf=%d", sent, wait, queued, acked, lost, rate, next, buf)
 }
 
+func (u *u2conn) push(d []byte) {
+	u.pendMu.Lock()
+	u.pend = append(u.pend, d)
+	u.pendMu.Unlock()
+	select {
+	case u.sig <- struct{}{}:
+	default:
+	}
+}
+
+func (u *u2conn) pop() ([]byte, bool) {
+	u.pendMu.Lock()
+	defer u.pendMu.Unlock()
+	if len(u.pend) == 0 {
+		return nil, false
+	}
+	d := u.pend[0]
+	u.pend = u.pend[1:]
+	return d, true
+}
+
 func (u *u2conn) Read(p []byte) (int, error) {
 	if len(u.left) > 0 {
 		n := copy(p, u.left)
@@ -510,17 +529,21 @@ func (u *u2conn) Read(p []byte) (int, error) {
 		defer t.Stop()
 		timeout = t.C
 	}
-	select {
-	case d := <-u.deliver:
-		n := copy(p, d)
-		if n < len(d) {
-			u.left = d[n:]
+	for {
+		if d, ok := u.pop(); ok {
+			n := copy(p, d)
+			if n < len(d) {
+				u.left = d[n:]
+			}
+			return n, nil
 		}
-		return n, nil
-	case <-timeout:
-		return 0, errors.New("timeout")
-	case <-u.closed:
-		return 0, errors.New("closed")
+		select {
+		case <-u.sig:
+		case <-timeout:
+			return 0, errors.New("timeout")
+		case <-u.closed:
+			return 0, errors.New("closed")
+		}
 	}
 }
 
