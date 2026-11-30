@@ -199,7 +199,7 @@ func main() {
 		}()
 	}
 	if *udp2Addr != "" {
-		lu, err := cdt.ListenUDP2(*udp2Addr, 200)
+		lu, err := cdt.ListenUDP2(*udp2Addr, 50)
 		if err != nil {
 			log.Fatal(err)
 		}

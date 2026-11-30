@@ -16,7 +16,7 @@ const (
 	u2Hello    = 3
 	u2HelloAck = 4
 	u2Hdr      = 21
-	u2Seg      = 1200
+	u2Seg      = 1316
 	u2Win      = 2048
 )
 
