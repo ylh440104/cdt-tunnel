@@ -32,8 +32,15 @@ func (q *quicConn) Ping() error {
 
 func quicConfig() *quic.Config {
 	return &quic.Config{
-		MaxIdleTimeout:  5 * time.Minute,
-		KeepAlivePeriod: 25 * time.Second,
+		MaxIdleTimeout:                 5 * time.Minute,
+		KeepAlivePeriod:                25 * time.Second,
+		InitialStreamReceiveWindow:     8 << 20,
+		MaxStreamReceiveWindow:         64 << 20,
+		InitialConnectionReceiveWindow: 16 << 20,
+		MaxConnectionReceiveWindow:     128 << 20,
+		EnableDatagrams:                false,
+		DisablePathMTUDiscovery:        false,
+		MaxIncomingStreams:             64,
 	}
 }
 
