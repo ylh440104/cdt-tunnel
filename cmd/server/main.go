@@ -49,6 +49,7 @@ func main() {
 	relaySecret := flag.String("relay-secret", "", "")
 	peer := flag.String("peer", "", "")
 	sniAllow := flag.String("sni-allow", "", "")
+	allowAny := flag.Bool("allow-any-sni", false, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
 	secretFile := flag.String("secret-file", "", "")
 	flag.Parse()
@@ -156,20 +157,20 @@ func main() {
 		if err != nil {
 			return
 		}
-		go route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax)
+		go route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny)
 	}
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool) {
 	c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
-		passthrough(c, head, "", fb, allow, passMax)
+		passthrough(c, head, "", fb, allow, passMax, anySNI)
 		return
 	}
 	sni, sid, _, perr := cdt.ParseClientHello(head)
 	if perr != nil || !cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c)) {
-		passthrough(c, head, sni, fb, allow, passMax)
+		passthrough(c, head, sni, fb, allow, passMax, anySNI)
 		return
 	}
 	c.SetReadDeadline(time.Time{})
@@ -187,8 +188,16 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 	}
 }
 
-func passthrough(c net.Conn, head []byte, sni, fb string, allow []string, passMax int64) {
+func passthrough(c net.Conn, head []byte, sni, fb string, allow []string, passMax int64, anySNI bool) {
 	c.SetReadDeadline(time.Time{})
+	if sni == "" || net.ParseIP(sni) != nil || strings.ContainsAny(sni, "/\\:@ ") {
+		c.Close()
+		return
+	}
+	if len(allow) == 0 && !anySNI {
+		c.Close()
+		return
+	}
 	if len(allow) > 0 && !containsFold(allow, sni) {
 		c.Close()
 		return
