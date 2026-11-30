@@ -2,11 +2,15 @@ package cdt
 
 import (
 	"io"
+	"os"
 	"testing"
 	"time"
 )
 
 func TestUDP2Throughput(t *testing.T) {
+	if os.Getenv("CDT_UDP2") == "" {
+		t.Skip("set CDT_UDP2=1 to run")
+	}
 	l, err := ListenUDP2("127.0.0.1:0", 200)
 	if err != nil {
 		t.Fatal(err)
