@@ -56,6 +56,7 @@ func main() {
 	allowAny := flag.Bool("allow-any-sni", false, "")
 	h2 := flag.Bool("h2", false, "")
 	ownTLS := flag.Bool("owntls", false, "")
+	quicAddr := flag.String("quic", "", "")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -159,6 +160,28 @@ func main() {
 		ReadHeaderTimeout: 10 * time.Second,
 	}
 
+	if *quicAddr != "" {
+		qalpn := cdt.DeriveALPN(sec)
+		lq, err := cdt.ListenQUIC(*quicAddr, crt, qalpn)
+		if err != nil {
+			log.Fatal(err)
+		}
+		log.Printf("cdt: quic listening on %s alpn=%s", *quicAddr, qalpn)
+		go func() {
+			for {
+				conn, err := cdt.AcceptQUIC(lq)
+				if err != nil {
+					continue
+				}
+				s, err := cdt.NewSession(conn, sh, sec, false)
+				if err != nil {
+					continue
+				}
+				go keepalive(s)
+				go cdt.Relay(s)
+			}
+		}()
+	}
 	ln, err := net.Listen("tcp", *listen)
 	if err != nil {
 		log.Fatal(err)

@@ -22,3 +22,7 @@ func DeriveWSPath(secret []byte) string {
 func DeriveH2Path(secret []byte) string {
 	return "/api/v1/" + deriveToken(secret, "h2") + ".m4s"
 }
+
+func DeriveALPN(secret []byte) string {
+	return "h3-" + deriveToken(secret, "alpn")
+}

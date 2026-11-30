@@ -78,6 +78,18 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	}
 	raw.SetDeadline(time.Time{})
 	var tr cdt.Conn
+	if cfg.transport == "quic" {
+		c, qerr := cdt.DialQUIC(server, sni, cdt.DeriveALPN([]byte(cfg.secret)), loadPin(cfg.pin, cfg.tofu).verify)
+		if qerr != nil {
+			uc.Close()
+			return nil, qerr
+		}
+		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
+		if serr != nil {
+			return nil, serr
+		}
+		return sess, nil
+	}
 	if cfg.transport == "flv" || cfg.transport == "h2" {
 		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeToken([]byte(cfg.secret)))
 		var c cdt.Conn
