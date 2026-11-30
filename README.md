@@ -1,115 +1,194 @@
 # cdt
 
-WebSocket over TLS 的隧道参考实现。零第三方依赖，只用 Go 标准库。
+自部署的加密隧道。像 hysteria2 / shadowsocks / trojan 一样，自己的机器跑服务端，自己的设备跑客户端。
 
-不是 VPN，不引入任何已知隧道协议：链路上看到的就是一次普通网站发起的 `GET /api/v1/ws` 升级请求，之后是二进制的 WebSocket 消息流。
+不同之处：它不发明新的握手，而是**借用别人的 TLS 身份**——未通过认证的连接会被原样转发到 SNI 指向的真实站点，所以主动探测看到的是那家真实服务器，不是你的。
 
-## 设计
+零第三方协议依赖。传输层只用 RFC 标准：TLS 1.3、HTTP/2、HTTP/1.1、WebSocket。
 
+## 特性
+
+- 三种传输形态：`h2`（HTTP/2 数据流）、`flv`（HTTP chunked 长连接）、`ws`（WebSocket）
+- 可选的**自实现 TLS 1.3 服务端**，握手字节完全可控（`-owntls`）
+- 借 SNI 身份：不需要域名、不需要证书签发，未认证流量透传到真站
+- 双身份：一个 TCP 连接的上下行拆到两条独立隧道，可落在不同 IP
+- 客户端多端点、健康探测、自动降权、按体积/时长轮换
+- 端到端 AEAD：X25519 + ChaCha20-Poly1305，CDN 和服务端都读不到内容
+- 流量塑形：四种包长分布（live / video / chat / api）+ 令牌桶限速
+- 零共享默认值：路径、API 前缀、伪装页全部从 secret 派生，每个部署唯一
+
+## 快速开始
+
+服务端：
+
+```bash
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout srv.key -out srv.pem -subj '/CN=node'
+
+openssl rand -hex 32 > /etc/cdt/secret
+
+./cdt_srv -listen :443 -cert srv.pem -key srv.key \
+  -secret-file /etc/cdt/secret \
+  -sni-allow <你要借的域名> \
+  -h2 -owntls
 ```
-本地应用
-   │  SOCKS5
-   ▼
-cdt client ── TLS(443) ──►  cdt server ── TCP ──► 目标
-             │
-             └ WebSocket 二进制帧
-                └ 封套(8B头 + 随机 padding)
-                   └ 隧道帧(1B类型 + 2B流ID + 4B长度)
-```
-
-四层结构，每层只解决一件事：
-
-1. **传输层**：手写 RFC6455（握手 + 帧编解码 + ping/pong/close），不引 gorilla。
-2. **封套层**：`padLen(4) | frameLen(4) | 随机填充 | 帧`。这一层负责把长度分布打散，让记录长度不再暴露业务负载形状。
-3. **帧层**：`type(1) | streamID(2) | len(4) | payload`，四种类型 OPEN / DATA / CLOSE / WIN。
-4. **流层**：单条 WebSocket 连接上跑多路复用，每流 512 KiB 信用窗口，消费一半回补一次，避免高速下载把内存打爆。
-
-## 反检测相关的三件事
-
-**鉴权不产生额外往返。** 客户端把 `HMAC-SHA256(secret, ts:nonce)` 塞进 `Sec-WebSocket-Protocol` 请求头，格式 `ts.nonce.sig`。服务端校验时间窗 ±300 秒。这是 WebSocket 子协议协商的合法用法，DPI 看到的只是一串正常的 subprotocol 列表，没有自定义头，没有额外握手机器人。
-
-**未授权请求退化成普通站点。** 路径不对、没带 token、token 过期，一律返回那台机器上"本来就在跑"的 nginx 风格页面或 404。主动探测拿不到任何区分信号：`curl -k https://host/api/v1/ws` 和一个不存在的路径表现完全一致。
-
-**长度与时序由 Shaper 控制。** `-pad-min/-pad-max` 给每条消息加随机填充，`-jitter` 给每条消息加 0..N 毫秒随机延时。实测的副作用是吞吐下降约 30%，代价换长度分布熵。
-
-## 编译
-
-```
-go build -o cdt-server ./cmd/server
-go build -o cdt-client ./cmd/client
-```
-
-## 部署
-
-服务端需要一对真实证书（域名签发，不要自签）：
-
-```
-./cdt-server -listen :443 -cert /etc/letsencrypt/live/x/fullchain.pem \
-  -key /etc/letsencrypt/live/x/privkey.pem \
-  -secret "$(openssl rand -hex 32)" -mask /api/v1/ws \
-  -camo https://127.0.0.1:8080 -pad-min 64 -pad-max 1400 -jitter 4
-```
-
-`-camo` 指向本机一个真实的 Web 服务时，所有非隧道请求会被反向代理过去，伪装度最高；不填则内置一个静态页面。端口建议直接占 443，让"这个域名在跑网站"这件事成立。
 
 客户端：
 
+```bash
+./cdt_cli -listen 127.0.0.1:1080 \
+  -server <服务器IP>:443 \
+  -sni <同一个域名> \
+  -transport h2 \
+  -secret-file /etc/cdt/secret \
+  -tofu /etc/cdt/pin \
+  -conns 4 -profile live -rate 6000000 \
+  -strict
 ```
-./cdt-client -listen 127.0.0.1:1080 -server your.domain:443 -sni your.domain \
-  -secret "$SECRET" -path /api/v1/ws -pad-min 64 -pad-max 1400 -jitter 4
+
+`-tofu` 会在首次连接时记录服务器证书指纹，之后每次校验。也可以直接用 `-pin <sha256>` 写死。
+
+不传 `-path` / `-flv-path` 时，路径由 secret 派生，两端自动一致——**不要配死路径**，那是共享指纹。
+
+## 域名怎么选
+
+这是部署里唯一需要动脑的地方，代码不替你做决定，也不提供默认值。
+
+要求：
+
+1. 日活大，封它代价高
+2. 你机房所在的 ASN 里也有它的节点（一致性更好）
+3. A 记录数量多（被抽检时“某个 IP 不在列表里”相对不显眼）
+4. 支持 TLS 1.3 + HTTP/2
+
+查法：
+
+```bash
+dig +short <候选域名> | head -5
+whois -h whois.cymru.com " -v <上面返回的某个IP>"
 ```
 
-之后 `curl -x socks5h://127.0.0.1:1080 https://example.com` 即可。`-insecure` 只用于自签证书的本机测试。
+**不要照抄任何文档里的示例域名。** 所有人用同一个域名，那个域名就成了可枚举的目标。
 
-### 套 CDN
+## 传输形态
 
-域名指向 Cloudflare，开启代理（橙云），源站用 Full (strict)。这样：
-
-- 客户端看到的目的地 IP 是 Cloudflare 的，不再是孤零零的小 VPS
-- TLS 终结在边缘，源站只需要接受 CF 回源
-- 代价是客户端到 CF 之间不是端到端，且 CF 对 WebSocket 有空闲超时（约 100 秒），代码里 25~45 秒的随机心跳正好覆盖
-
-## 参数
-
-| 参数 | 默认 | 说明 |
+| 形态 | 外形 | 适合 |
 |---|---|---|
-| `-listen` | `:8443` / `127.0.0.1:1080` | 监听地址 |
-| `-server` | — | 服务端 `host:port` |
-| `-sni` | 同 host | TLS SNI 与证书校验名 |
-| `-path` | `/api/v1/ws` | 隧道路径，两端必须一致 |
-| `-mask` | `/api/v1/ws` | 服务端识别的路径 |
-| `-secret` | — | 预共享密钥，两端一致 |
-| `-camo` | 空 | 非隧道请求的回源地址 |
-| `-pad-min/-pad-max` | 0 / 0 | 每条消息的随机填充区间（字节） |
-| `-jitter` | 0 | 每条消息 0..N 毫秒随机延时 |
-| `-insecure` | false | 跳过证书校验，仅测试 |
+| `h2` | HTTP/2 请求，`:path` 为媒体文件 | 默认推荐 |
+| `flv` | `GET` + chunked，`Content-Type: video/x-flv` | 直播类身份 |
+| `ws` | WebSocket 升级 | 通用兜底 |
 
-## 实测
+服务端同时支持三种，客户端用 `-transport` 选。开 `-h2` 后 ALPN 为 `h2,http/1.1`；客户端的 ALPN 会跟随传输类型自动设置。
 
-本机 arm64 环境，自签证书，`-pad-max 512 -jitter 3`：
+## 双身份
 
-- 5 MB 随机文件经隧道下载，MD5 一致（`637f3790bdeaf42d8e03d8ed08150d63`）
-- 8 路并发各拉 5 MB，全部 200
-- 单流吞吐约 7.6 MB/s
-- kill 服务端后客户端首次请求失败，服务端重启后下一次请求自动重建连接、无需重启客户端
-- 未带 token 的 Upgrade 请求返回 404，响应体是 nginx 风格页面，与不存在路径无差异
+上下行分别走两条隧道：
 
-## 已知短板
+```bash
+./cdt_cli ... \
+  -server <A机>:443 -sni <下行域名> -transport h2 -profile live -rate 6000000 \
+  -up-server <B机>:443 -up-sni-pool <上行域名> -up-transport ws -up-profile chat -up-rate 500000
+```
 
-- **TLS 指纹是 Go 标准库的。** 这是目前最大的破绽：Go 的 ClientHello 密码套件顺序、扩展集合、`supported_versions` 排布都和 Chrome 不同。要用的话把 `dial()` 里那三行换成 uTLS：
+A 机需要开中继口：
 
-  ```go
-  uconn := utls.UClient(raw, &utls.Config{ServerName: sni, NextProtos: []string{"http/1.1"}}, utls.HelloChrome_Auto)
-  if err := uconn.Handshake(); err != nil { ... }
-  ```
+```bash
+./cdt_srv -listen :443 ... -relay 10.0.0.2:9443 -relay-secret <另一个随机串>
+```
 
-  之后其余代码不用动，`DialWS` 只依赖 `net.Conn`。
-- **没有 ECH。** SNI 明文可见，只能靠"SNI 就是真域名"来过关。
-- **没有 UDP。** SOCKS5 只处理 CONNECT，没有 UDP ASSOCIATE，DNS 走 socks5h 由服务端解析。
-- **单连接多路复用是单点。** 连接断了上面所有流一起断，没有跨连接的流迁移。
-- **窗口更新粒度粗。** 消费一半才回补，高延迟长肥管道下吞吐不如 BBR 之类。
-- **长度塑形只做了 padding，没做速率曲线。** 真正的"看起来像在看视频"需要按码率塑形，现在只做了抖动。
+B 机指向 A：
+
+```bash
+./cdt_srv -listen :443 ... -peer 10.0.0.1:9443 -relay-secret <同一个串>
+```
+
+中继链路是 AEAD 加密 + 时间戳 + 一次性 nonce。上下行落在不同 ASN，各自符合真实比例。
+
+## 安全模型
+
+| 项 | 实现 |
+|---|---|
+| 内容机密性 | X25519 ECDH + ChaCha20-Poly1305 逐帧 |
+| 服务器认证 | 证书 pin / TOFU，不匹配即断 |
+| 抗重放 | SID 150s、token 330s 一次性缓存，绑定客户端 IP |
+| 传输版本 | 仅 TLS 1.3 |
+| 中继滥用 | SNI 白名单，默认拒绝；拒 IP 字面量；单连接 64 KB 上限 |
+| 不可用性 | 每 IP 并发上限、2.5s 握手超时 |
+| 密钥管理 | 支持 `-secret-file`，不出现在进程列表 |
+
+不写 `-pin` 也不写 `-tofu` 时客户端**拒绝启动**——不允许“默认信任任何人”。
+
+## 隐蔽性
+
+已对齐：TLS ClientHello 指纹（uTLS Chrome + GREASE）、ServerHello（`-owntls` 自实现）、ALPN、HTTP/2 帧节奏、请求头、内容类型、包长分布、速率曲线、连接寿命、握手与探测的时间抖动、路径与伪装页。
+
+未对齐，也无法用代码解决：
+
+- **ASN 一致性**：服务器 IP 属于哪家，改不了。只能靠选机房。
+- **DNS 记录成员**：对方解析你借的域名，你的 IP 不在 A 记录里。这条永远为假，只能靠选 A 记录多的域名降低抽检概率。
+
+## 全局代理
+
+两种方式，都只在有 root 的设备上用：
+
+```bash
+# TUN（覆盖 TCP + UDP + ICMP），需要 /dev/net/tun
+cd cdt-tun && go build ./cmd/cdt-tun
+./cdt-tun -tun tun0 -gateway 10.7.0.1 -socks 127.0.0.1:1080 -setup
+
+# REDIRECT（仅 TCP，零依赖）
+./cdt_redir -listen 127.0.0.1:7891 -socks 127.0.0.1:1080
+./cdt_redir -rules    # 打印需要的 iptables 命令
+```
+
+TUN 部分在独立模块里，需要 Go 1.27+（gvisor 依赖）。主模块只需 Go 1.24。
+
+## 构建
+
+```bash
+go build -o cdt_srv ./cmd/server
+go build -o cdt_cli ./cmd/client
+go build -o cdt_redir ./cmd/redir
+```
+
+交叉编译到 arm64：
+
+```bash
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o cdt_srv ./cmd/server
+```
+
+仓库里的 GitHub Actions 会跑 vet + 全部测试，并产出 arm64 二进制。
+
+## 项目结构
+
+```
+cdt/
+├── ws.go          RFC 6455 手写实现
+├── h2.go          最小 HTTP/2 帧层
+├── flv.go         HTTP chunked 传输
+├── tls13.go       自实现 TLS 1.3 服务端（-owntls）
+├── crypto.go      X25519 + HKDF + ChaCha20-Poly1305
+├── session.go     多路复用、信用流控、数据报模式
+├── frame.go       帧编解码、包长分布、令牌桶
+├── sniff.go       ClientHello 解析
+├── pair.go        双身份配对
+├── peer.go        跨机中继（AEAD + 防重放）
+├── replay.go      SID / token 一次性缓存
+├── camopage.go    伪装页派生
+├── path.go        路径与 API 前缀派生
+└── cmd/
+    ├── server/    双面 443、白名单、限流
+    ├── client/    SOCKS5、连接池、探测、双身份
+    └── redir/     REDIRECT 透明代理
+```
+
+## 已知限制
+
+- 自实现 TLS 1.3 没有 RFC 8448 测试向量覆盖，也没有 KeyUpdate / session ticket / 0-RTT
+- SOCKS5 只支持 CONNECT 和 UDP ASSOCIATE，没有 BIND
+- 单条 TCP 连接内仍有队头阻塞（靠多连接缓解）
+- 没有 QUIC 传输（弱网表现不如 hysteria2）
 
 ## 合规
 
-企业内部穿透、跨境合规业务、红队评估、隐私保护都是正当用途。各国对加密隧道与规避网络管控的规定差异很大，用之前先确认你所在环境的授权与法律边界。
+企业内部穿透、跨境合规业务、红队评估、隐私保护都是正当用途。各国对加密隧道与规避网络管控的规定差异很大，部署前确认所在环境的授权与法律边界。作者不对使用者的行为负责。
