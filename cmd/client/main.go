@@ -4,6 +4,8 @@ import (
 	"flag"
 	"log"
 	"net"
+	"os"
+	"strings"
 )
 
 func main() {
@@ -15,6 +17,7 @@ func main() {
 	transport := flag.String("transport", "flv", "")
 	flvPath := flag.String("flv-path", "/live/stream.flv", "")
 	secret := flag.String("secret", "", "")
+	secretFile := flag.String("secret-file", "", "")
 	pin := flag.String("pin", "", "")
 	tofu := flag.String("tofu", "", "")
 	conns := flag.Int("conns", 4, "")
@@ -33,6 +36,11 @@ func main() {
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
 
+	if *secretFile != "" {
+		if b, err := os.ReadFile(*secretFile); err == nil {
+			*secret = strings.TrimSpace(string(b))
+		}
+	}
 	if *pin == "" && *tofu == "" {
 		log.Println("cdt: refusing to start without -pin or -tofu (mitm protection)")
 		return

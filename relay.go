@@ -59,3 +59,19 @@ func relayOne(st *Stream) {
 	}
 	Bridge(st, c)
 }
+
+func BridgeLimited(a io.ReadWriteCloser, b io.ReadWriteCloser, max int64) {
+	done := make(chan struct{}, 2)
+	go func() {
+		io.CopyN(a, b, max)
+		done <- struct{}{}
+	}()
+	go func() {
+		io.CopyN(b, a, max)
+		done <- struct{}{}
+	}()
+	<-done
+	a.Close()
+	b.Close()
+	<-done
+}

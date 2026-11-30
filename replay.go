@@ -36,18 +36,18 @@ var (
 	tokGuard = newGuard(330 * time.Second)
 )
 
-func CheckAndMarkSID(secret []byte, sni string, sid []byte) bool {
+func CheckAndMarkSID(secret []byte, sni string, sid []byte, ip string) bool {
 	if !CheckSID(secret, sni, sid) {
 		return false
 	}
-	return sidGuard.firstUse(string(sid))
+	return sidGuard.firstUse(string(sid) + "|" + ip)
 }
 
-func CheckAndMarkToken(secret []byte, tok string) bool {
+func CheckAndMarkToken(secret []byte, tok, ip string) bool {
 	if !CheckToken(secret, tok) {
 		return false
 	}
-	return tokGuard.firstUse(tok)
+	return tokGuard.firstUse(tok + "|" + ip)
 }
 
 func exchange(c Conn, secret []byte, client bool) ([]byte, []byte, error) {

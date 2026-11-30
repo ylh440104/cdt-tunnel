@@ -48,6 +48,9 @@ func main() {
 	relay := flag.String("relay", "", "")
 	relaySecret := flag.String("relay-secret", "", "")
 	peer := flag.String("peer", "", "")
+	sniAllow := flag.String("sni-allow", "", "")
+	passMax := flag.Int64("pass-max", 1048576, "")
+	secretFile := flag.String("secret-file", "", "")
 	flag.Parse()
 
 	if *cert == "" || *key == "" || *secret == "" {
@@ -66,12 +69,18 @@ func main() {
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"http/1.1"},
 	}
+	if *secretFile != "" {
+		if b, err := os.ReadFile(*secretFile); err == nil {
+			*secret = strings.TrimSpace(string(b))
+		}
+	}
 	sec := []byte(*secret)
+	allow := splitCSV(*sniAllow)
 	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate}
 	page := cdt.NewCamo(*camo)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == *flv && cdt.CheckAndMarkToken(sec, r.URL.Query().Get("token")) {
+		if r.URL.Path == *flv && cdt.CheckAndMarkToken(sec, r.URL.Query().Get("token"), clientIP(r)) {
 			hj, ok := w.(http.Hijacker)
 			if !ok {
 				return
@@ -95,7 +104,7 @@ func main() {
 			return
 		}
 		up := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
-		if r.URL.Path == *mask && up && cdt.CheckAndMarkToken(sec, r.Header.Get("Sec-WebSocket-Protocol")) {
+		if r.URL.Path == *mask && up && cdt.CheckAndMarkToken(sec, r.Header.Get("Sec-WebSocket-Protocol"), clientIP(r)) {
 			ws, err := cdt.AcceptWS(w, r)
 			if err != nil {
 				return
@@ -145,20 +154,20 @@ func main() {
 		if err != nil {
 			return
 		}
-		go route(c, cl.ch, tcfg, sec, *fallback)
+		go route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax)
 	}
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64) {
 	c.SetReadDeadline(time.Now().Add(15 * time.Second))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
-		passthrough(c, head, "", fb)
+		passthrough(c, head, "", fb, allow, passMax)
 		return
 	}
 	sni, sid, _, perr := cdt.ParseClientHello(head)
-	if perr != nil || !cdt.CheckSID(sec, sni, sid) {
-		passthrough(c, head, sni, fb)
+	if perr != nil || !cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c)) {
+		passthrough(c, head, sni, fb, allow, passMax)
 		return
 	}
 	c.SetReadDeadline(time.Time{})
@@ -176,8 +185,12 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 	}
 }
 
-func passthrough(c net.Conn, head []byte, sni, fb string) {
+func passthrough(c net.Conn, head []byte, sni, fb string, allow []string, passMax int64) {
 	c.SetReadDeadline(time.Time{})
+	if len(allow) > 0 && !containsFold(allow, sni) {
+		c.Close()
+		return
+	}
 	target := fb
 	if target == "" {
 		if sni == "" {
@@ -198,7 +211,7 @@ func passthrough(c net.Conn, head []byte, sni, fb string) {
 			return
 		}
 	}
-	cdt.Bridge(c, u)
+	cdt.BridgeLimited(c, u, passMax)
 }
 
 func keepalive(s *cdt.Session) {
@@ -214,4 +227,39 @@ func keepalive(s *cdt.Session) {
 			}
 		}
 	}
+}
+
+func clientIP(r *http.Request) string {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	return host
+}
+
+func splitCSV(s string) []string {
+	var out []string
+	for _, v := range strings.Split(s, ",") {
+		if v = strings.TrimSpace(v); v != "" {
+			out = append(out, v)
+		}
+	}
+	return out
+}
+
+func containsFold(list []string, v string) bool {
+	for _, s := range list {
+		if strings.EqualFold(s, v) {
+			return true
+		}
+	}
+	return false
+}
+
+func remoteIP(c net.Conn) string {
+	host, _, err := net.SplitHostPort(c.RemoteAddr().String())
+	if err != nil {
+		return c.RemoteAddr().String()
+	}
+	return host
 }
