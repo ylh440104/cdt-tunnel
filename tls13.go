@@ -394,8 +394,19 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	}
 	t.readIV = cIV
 
+	var eeExts []byte
+	if alpn != "" {
+		name := []byte(alpn)
+		body := []byte{byte((1 + len(name)) >> 8), byte(1 + len(name)), byte(len(name))}
+		body = append(body, name...)
+		eeExts = append(eeExts, 0, 16, byte(len(body)>>8), byte(len(body)))
+		eeExts = append(eeExts, body...)
+	}
+	var eeBody []byte
+	eeBody = append(eeBody, byte(len(eeExts)>>8), byte(len(eeExts)))
+	eeBody = append(eeBody, eeExts...)
 	var ee []byte
-	hsHeader(tlsHsEncExtensions, []byte{0, 0}, &ee)
+	hsHeader(tlsHsEncExtensions, eeBody, &ee)
 	if err := t.writeRecord(tlsRecHandshake, ee); err != nil {
 		return nil, err
 	}
@@ -450,7 +461,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	sAp := deriveSecret(master, "s ap traffic", appHash)
 
 	cFinKey := expandLabel(cHs, "finished", nil, 32)
-	want := hmacSHA256(cFinKey, finHash)
+	want := hmacSHA256(cFinKey, appHash)
 	got, err := t.readHandshakeMsg()
 	if err != nil {
 		return nil, err
