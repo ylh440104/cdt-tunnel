@@ -9,6 +9,7 @@ import (
 	"net"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -52,6 +53,7 @@ type u2conn struct {
 	hiSack  uint32
 	acked   int64
 	lost    int64
+	recvSeg int64
 
 	rcvMu   sync.Mutex
 	rcvNext uint32
@@ -303,8 +305,8 @@ func (u *u2conn) pump() {
 		case <-st.C:
 			if u2statsOn {
 				u.mu.Lock()
-				log.Printf("u2stats inflight=%d tokens=%.0f srtt=%v acked=%d lost=%d dup=%d hi=%d rate=%.0f queued=%d",
-					len(u.waiting), u.tokens, u.srtt, u.acked, u.lost, u.dupAck, u.hiSack, u.rate, len(u.out)-u.outOff)
+				log.Printf("u2stats inflight=%d tokens=%.0f srtt=%v acked=%d lost=%d dup=%d hi=%d rate=%.0f queued=%d recv=%d",
+					len(u.waiting), u.tokens, u.srtt, u.acked, u.lost, u.dupAck, u.hiSack, u.rate, len(u.out)-u.outOff, atomic.LoadInt64(&u.recvSeg))
 				u.mu.Unlock()
 			}
 		case <-pr.C:
@@ -346,6 +348,10 @@ func (u *u2conn) rcvBits() uint64 {
 }
 
 func (u *u2conn) feed(typ byte, b []byte) {
+	if u2statsOn {
+		atomic.AddInt64(&u.recvSeg, 1)
+	}
+
 	if typ == u2Hello || typ == u2HelloAck {
 		return
 	}
