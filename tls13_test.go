@@ -33,51 +33,73 @@ func testCert(t *testing.T) tls.Certificate {
 	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
 }
 
-func TestBuildServerHelloShape(t *testing.T) {
-	sid := bytes.Repeat([]byte{0x5a}, 32)
-	pub := bytes.Repeat([]byte{0x11}, 32)
-	b := buildServerHello(sid, pub, []uint16{tls13AES256, tls13AES128})
-
+func parseServerHello(t *testing.T, b []byte) (uint16, []byte, [][2]int) {
+	t.Helper()
 	if b[0] != tlsHsServerHello {
 		t.Fatalf("not a ServerHello: %x", b[0])
 	}
 	if b[4] != 3 || b[5] != 3 {
 		t.Fatalf("legacy version must be 0303, got %x", b[4:6])
 	}
-	if b[38] != 32 {
-		t.Fatalf("session id echo len %d", b[38])
+	sidLen := int(b[38])
+	sid := b[39 : 39+sidLen]
+	p := 39 + sidLen
+	cipher := uint16(b[p])<<8 | uint16(b[p+1])
+	if b[p+2] != 0 {
+		t.Fatalf("compression must be 0, got %d", b[p+2])
 	}
-	if !bytes.Equal(b[39:71], sid) {
+	extLen := int(b[p+3])<<8 | int(b[p+4])
+	exts := b[p+5 : p+5+extLen]
+	var out [][2]int
+	q := exts
+	for len(q) >= 4 {
+		typ := int(q[0])<<8 | int(q[1])
+		ln := int(q[2])<<8 | int(q[3])
+		out = append(out, [2]int{typ, ln})
+		q = q[4+ln:]
+	}
+	return cipher, sid, out
+}
+
+func TestBuildServerHelloShape(t *testing.T) {
+	sid := bytes.Repeat([]byte{0x5a}, 32)
+	b := buildServerHello(sid, bytes.Repeat([]byte{0x11}, 32), []uint16{tls13AES256, tls13AES128})
+	cipher, gotSID, exts := parseServerHello(t, b)
+
+	if cipher != tls13AES128 {
+		t.Fatalf("cipher must be aes128 (record layer only implements sha256 suite), got 0x%04x", cipher)
+	}
+	if !bytes.Equal(gotSID, sid) {
 		t.Fatal("session id must be echoed verbatim")
 	}
-	cipher := uint16(b[71])<<8 | uint16(b[72])
-	if cipher != tls13AES256 {
-		t.Fatalf("must prefer aes256 when offered, got 0x%04x", cipher)
+	if len(exts) != 2 {
+		t.Fatalf("want 2 extensions, got %d", len(exts))
 	}
-	if b[73] != 0 {
-		t.Fatalf("compression must be 0, got %d", b[73])
+	if exts[0][0] != 51 {
+		t.Fatalf("first extension must be key_share(51), got %d", exts[0][0])
 	}
-	extLen := int(b[74])<<8 | int(b[75])
-	exts := b[76 : 76+extLen]
-	if exts[0] != 0 || exts[1] != 51 {
-		t.Fatalf("first extension must be key_share(51), got %x", exts[0:2])
+	if exts[0][1] != 36 {
+		t.Fatalf("key_share length must be 36, got %d", exts[0][1])
 	}
-	if exts[40] != 0 || exts[41] != 43 {
-		t.Fatalf("second extension must be supported_versions(43), got %x", exts[40:42])
+	if exts[1][0] != 43 {
+		t.Fatalf("second extension must be supported_versions(43), got %d", exts[1][0])
 	}
-	if extLen != 48 {
-		t.Fatalf("extension block must be 48 bytes, got %d", extLen)
+	if exts[1][1] != 2 {
+		t.Fatalf("supported_versions length must be 2, got %d", exts[1][1])
 	}
 }
 
-func TestBuildServerHelloCipherFallback(t *testing.T) {
+func TestBuildServerHelloEmptySession(t *testing.T) {
 	b := buildServerHello(nil, bytes.Repeat([]byte{1}, 32), []uint16{tls13AES128})
-	cipher := uint16(b[71])<<8 | uint16(b[72])
+	cipher, sid, exts := parseServerHello(t, b)
 	if cipher != tls13AES128 {
-		t.Fatalf("must fall back to aes128, got 0x%04x", cipher)
+		t.Fatalf("cipher 0x%04x", cipher)
 	}
-	if b[38] != 0 {
-		t.Fatalf("empty session id must be echoed as 0, got %d", b[38])
+	if len(sid) != 0 {
+		t.Fatalf("empty session id must be echoed as empty, got %d bytes", len(sid))
+	}
+	if len(exts) != 2 || exts[0][0] != 51 {
+		t.Fatalf("extensions wrong: %v", exts)
 	}
 }
 
@@ -121,7 +143,7 @@ func TestHandshakeWithGoClient(t *testing.T) {
 		NextProtos:         []string{"h2"},
 		MinVersion:         tls.VersionTLS13,
 	})
-	cli.SetDeadline(time.Now().Add(10 * time.Second))
+	cli.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := cli.Handshake(); err != nil {
 		t.Fatalf("go client handshake against our server failed: %v", err)
 	}

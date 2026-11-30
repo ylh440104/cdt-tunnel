@@ -352,12 +352,7 @@ func buildServerHello(sid, srvPub []byte, ciphers []uint16) []byte {
 	body = append(body, byte(len(sid)))
 	body = append(body, sid...)
 	cs := uint16(tls13AES128)
-	for _, c := range ciphers {
-		if c == tls13AES256 {
-			cs = tls13AES256
-			break
-		}
-	}
+	_ = ciphers
 	body = append(body, byte(cs>>8), byte(cs&0xff))
 	body = append(body, 0)
 	var exts []byte
