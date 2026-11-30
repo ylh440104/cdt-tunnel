@@ -19,6 +19,7 @@ const (
 )
 
 type Session struct {
+	tr       *traceStat
 	conn     Conn
 	enc      *codec
 	sha      *Shaper
@@ -56,6 +57,10 @@ func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error
 		nextID:   1,
 		acceptCh: make(chan *Stream, 64),
 		closed:   make(chan struct{}),
+	}
+	if traceOn {
+		s.tr = newTraceStat()
+		traceReg.Store(s, s.tr)
 	}
 	go s.readLoop()
 	return s, nil
@@ -100,8 +105,8 @@ func (s *Session) send(f frame) error {
 	default:
 	}
 	b := s.sha.Wrap(s.enc.seal(encodeFrame(f)))
-	if traceOn {
-		traceCount(int(f.typ), len(b))
+	if s.tr != nil {
+		s.tr.add(int(f.typ), len(b))
 	}
 	s.sha.Wait(len(b))
 	_, err := s.conn.Write(b)
@@ -458,26 +463,63 @@ func (st *Stream) Close() error {
 }
 
 var (
-	traceOn  = os.Getenv("CDT_TRACE") != ""
-	traceMu  sync.Mutex
-	traceAgg = map[int]map[int]int{}
+	traceOn   = os.Getenv("CDT_TRACE") != ""
+	traceReg  sync.Map
+	traceDump sync.Mutex
 )
 
-func traceCount(typ, n int) {
-	traceMu.Lock()
-	if traceAgg[typ] == nil {
-		traceAgg[typ] = map[int]int{}
+type traceStat struct {
+	mu   sync.Mutex
+	n    [8]int64
+	byt  [8]int64
+	hist map[int]int
+}
+
+func newTraceStat() *traceStat {
+	return &traceStat{hist: make(map[int]int, 4096)}
+}
+
+func (t *traceStat) add(typ, size int) {
+	if typ < 0 || typ >= 8 {
+		return
 	}
-	traceAgg[typ][n]++
-	traceMu.Unlock()
+	t.mu.Lock()
+	t.n[typ]++
+	t.byt[typ] += int64(size)
+	t.hist[size]++
+	t.mu.Unlock()
+}
+
+func (t *traceStat) dump(tag string) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var total int64
+	for i := 0; i < 8; i++ {
+		if t.n[i] > 0 {
+			fmt.Fprintf(os.Stderr, "TRACE %s typ=%d n=%d bytes=%d\n", tag, i, t.n[i], t.byt[i])
+			total += t.byt[i]
+		}
+	}
+	fmt.Fprintf(os.Stderr, "TRACE %s total_bytes=%d\n", tag, total)
+	kept := 0
+	for size, cnt := range t.hist {
+		if cnt > 50 {
+			fmt.Fprintf(os.Stderr, "TRACE %s size=%d n=%d\n", tag, size, cnt)
+			kept++
+			if kept > 20 {
+				break
+			}
+		}
+	}
 }
 
 func TraceDump() {
-	traceMu.Lock()
-	defer traceMu.Unlock()
-	for typ, m := range traceAgg {
-		for size, cnt := range m {
-			fmt.Fprintf(os.Stderr, "TRACE typ=%d size=%d n=%d\n", typ, size, cnt)
-		}
-	}
+	traceDump.Lock()
+	defer traceDump.Unlock()
+	i := 0
+	traceReg.Range(func(k, v any) bool {
+		i++
+		v.(*traceStat).dump(fmt.Sprintf("s%d", i))
+		return true
+	})
 }
