@@ -189,6 +189,7 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 			c.SetReadDeadline(time.Time{})
 			nc.setup()
 			go nc.pump()
+			go nc.watchStats()
 			return nc, nil
 		}
 	}
