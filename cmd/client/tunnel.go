@@ -34,9 +34,13 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	} else if sni == "" {
 		sni = host
 	}
+	protos := []string{"http/1.1"}
+	if cfg.transport == "h2" {
+		protos = []string{"h2", "http/1.1"}
+	}
 	uc := utls.UClient(raw, &utls.Config{
 		ServerName:            sni,
-		NextProtos:            []string{"h2", "http/1.1"},
+		NextProtos:            protos,
 		InsecureSkipVerify:    true,
 		VerifyPeerCertificate: loadPin(cfg.pin, cfg.tofu).verify,
 	}, utls.HelloChrome_Auto)
