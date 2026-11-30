@@ -423,12 +423,25 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 		}
 		log.Printf("u2ack got=%d bits=%x n=%d min=%d max=%d lastAck=%d", ack, bits, len(u.waiting), mn, mx, u.lastAck)
 	}
-	if s, ok := u.waiting[ack]; ok {
-		if s.tries == 0 {
-			u.sampleRTT(time.Since(s.first))
+	cumDel := 0
+	var sample time.Duration
+	hasSample := false
+	for seq := range u.waiting {
+		if seq <= ack {
+			if sg := u.waiting[seq]; sg != nil && sg.tries == 0 && !hasSample {
+				sample = time.Since(sg.first)
+				hasSample = true
+			}
+			delete(u.waiting, seq)
+			cumDel++
 		}
-		delete(u.waiting, ack)
-		u.acked++
+	}
+	if hasSample {
+		u.sampleRTT(sample)
+	}
+	u.acked += int64(cumDel)
+	if cumDel > 0 && ack > u.lastAck {
+		u.lastAck = ack
 	}
 	hi := ack
 	for i := uint(0); i < 64; i++ {
