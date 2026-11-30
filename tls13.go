@@ -202,6 +202,14 @@ func (t *tls13Conn) SetReadDeadline(tm time.Time) error {
 	return t.c.SetReadDeadline(tm)
 }
 
+func (t *tls13Conn) SetDeadline(tm time.Time) error {
+	return t.c.SetDeadline(tm)
+}
+
+func (t *tls13Conn) SetWriteDeadline(tm time.Time) error {
+	return t.c.SetWriteDeadline(tm)
+}
+
 func (t *tls13Conn) LocalAddr() net.Addr  { return t.c.LocalAddr() }
 func (t *tls13Conn) RemoteAddr() net.Addr { return t.c.RemoteAddr() }
 
