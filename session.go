@@ -101,7 +101,7 @@ func (s *Session) send(f frame) error {
 	}
 	b := s.sha.Wrap(s.enc.seal(encodeFrame(f)))
 	if traceOn {
-		traceCount(f.typ, len(b))
+		traceCount(int(f.typ), len(b))
 	}
 	s.sha.Wait(len(b))
 	_, err := s.conn.Write(b)
