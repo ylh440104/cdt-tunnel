@@ -20,17 +20,19 @@ type slot struct {
 }
 
 type tunnel struct {
-	cfg    config
-	mu     sync.Mutex
-	pool   []*slot
-	rr     uint
-	sniIdx int
-	up     *tunnel
-	hp     map[string]*health
+	cfg       config
+	mu        sync.Mutex
+	pool      []*slot
+	rr        uint
+	sniIdx    int
+	up        *tunnel
+	hp        map[string]*health
+	socksUser string
+	socksPass string
 }
 
 func newTunnel(cfg config) *tunnel {
-	return &tunnel{cfg: cfg, hp: make(map[string]*health)}
+	return &tunnel{cfg: cfg, hp: make(map[string]*health), socksUser: cfg.socksUser, socksPass: cfg.socksPass}
 }
 
 func (t *tunnel) pickSNI() string {

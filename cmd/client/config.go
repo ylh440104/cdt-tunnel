@@ -14,6 +14,8 @@ type config struct {
 	secret     string
 	pin        string
 	tofu       string
+	socksUser  string
+	socksPass  string
 	conns      int
 	padMin     int
 	padMax     int

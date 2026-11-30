@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"crypto/subtle"
 	"encoding/binary"
 	"errors"
 	"io"
@@ -57,14 +58,28 @@ func handleSocks(c net.Conn, t *tunnel) {
 	if hdr[0] != 5 {
 		return
 	}
+	var methods []byte
 	if n := int(hdr[1]); n > 0 {
-		ms := make([]byte, n)
-		if _, err := io.ReadFull(br, ms); err != nil {
+		methods = make([]byte, n)
+		if _, err := io.ReadFull(br, methods); err != nil {
 			return
 		}
 	}
-	if _, err := c.Write([]byte{5, 0}); err != nil {
-		return
+	if t.socksUser != "" {
+		if !hasMethod(methods, 2) {
+			c.Write([]byte{5, 0xFF})
+			return
+		}
+		if _, err := c.Write([]byte{5, 2}); err != nil {
+			return
+		}
+		if !checkSocksAuth(br, c, t.socksUser, t.socksPass) {
+			return
+		}
+	} else {
+		if _, err := c.Write([]byte{5, 0}); err != nil {
+			return
+		}
 	}
 	var req [4]byte
 	if _, err := io.ReadFull(br, req[:]); err != nil {
@@ -101,4 +116,41 @@ func handleSocks(c net.Conn, t *tunnel) {
 		return
 	}
 	cdt.Bridge(&readConn{Conn: c, r: br}, conn)
+}
+
+func hasMethod(m []byte, want byte) bool {
+	for _, b := range m {
+		if b == want {
+			return true
+		}
+	}
+	return false
+}
+
+func checkSocksAuth(br *bufio.Reader, c net.Conn, user, pass string) bool {
+	h := make([]byte, 2)
+	if _, err := io.ReadFull(br, h); err != nil {
+		return false
+	}
+	u := make([]byte, int(h[1]))
+	if _, err := io.ReadFull(br, u); err != nil {
+		return false
+	}
+	pl := make([]byte, 1)
+	if _, err := io.ReadFull(br, pl); err != nil {
+		return false
+	}
+	p := make([]byte, int(pl[0]))
+	if _, err := io.ReadFull(br, p); err != nil {
+		return false
+	}
+	ok := subtle.ConstantTimeCompare(u, []byte(user)) == 1 && subtle.ConstantTimeCompare(p, []byte(pass)) == 1
+	if !ok {
+		c.Write([]byte{1, 1})
+		return false
+	}
+	if _, err := c.Write([]byte{1, 0}); err != nil {
+		return false
+	}
+	return true
 }

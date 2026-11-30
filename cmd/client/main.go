@@ -20,6 +20,8 @@ func main() {
 	secretFile := flag.String("secret-file", "", "")
 	pin := flag.String("pin", "", "")
 	tofu := flag.String("tofu", "", "")
+	socksUser := flag.String("socks-user", "", "")
+	socksPass := flag.String("socks-pass", "", "")
 	conns := flag.Int("conns", 4, "")
 	padMin := flag.Int("pad-min", 0, "")
 	padMax := flag.Int("pad-max", 0, "")
@@ -60,6 +62,8 @@ func main() {
 		secret:     *secret,
 		pin:        *pin,
 		tofu:       *tofu,
+		socksUser:  *socksUser,
+		socksPass:  *socksPass,
 		conns:      *conns,
 		padMin:     *padMin,
 		padMax:     *padMax,
