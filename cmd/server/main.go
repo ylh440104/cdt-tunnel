@@ -14,6 +14,8 @@ import (
 	"cdt"
 )
 
+var lim *ipLimiter
+
 type connListener struct {
 	ch   chan net.Conn
 	addr net.Addr
@@ -50,6 +52,8 @@ func main() {
 	peer := flag.String("peer", "", "")
 	sniAllow := flag.String("sni-allow", "", "")
 	allowAny := flag.Bool("allow-any-sni", false, "")
+	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
+	handshakeMs := flag.Int("handshake-ms", 5000, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
 	secretFile := flag.String("secret-file", "", "")
 	flag.Parse()
@@ -144,6 +148,7 @@ func main() {
 	if err != nil {
 		log.Fatal(err)
 	}
+	lim = newIPLimiter(*maxPerIP)
 	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
 	go srv.Serve(cl)
 
@@ -157,12 +162,20 @@ func main() {
 		if err != nil {
 			return
 		}
-		go route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny)
+		ip := remoteIP(c)
+		if !lim.acquire(ip) {
+			c.Close()
+			continue
+		}
+		go func(c net.Conn, ip string) {
+			defer lim.release(ip)
+			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs)
+		}(c, ip)
 	}
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool) {
-	c.SetReadDeadline(time.Now().Add(15 * time.Second))
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int) {
+	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
 		passthrough(c, head, "", fb, allow, passMax, anySNI)
