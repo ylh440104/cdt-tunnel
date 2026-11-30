@@ -3,7 +3,9 @@ package cdt
 import (
 	"bytes"
 	"encoding/binary"
+	"fmt"
 	"io"
+	"os"
 	"sync"
 	"time"
 )
@@ -98,6 +100,9 @@ func (s *Session) send(f frame) error {
 	default:
 	}
 	b := s.sha.Wrap(s.enc.seal(encodeFrame(f)))
+	if traceOn {
+		traceCount(f.typ, len(b))
+	}
 	s.sha.Wait(len(b))
 	_, err := s.conn.Write(b)
 	if err == nil && s.budget > 0 {
@@ -450,4 +455,29 @@ func (st *Stream) Close() error {
 	st.s.mu.Unlock()
 	st.s.send(frame{typ: tClose, sid: st.id})
 	return nil
+}
+
+var (
+	traceOn  = os.Getenv("CDT_TRACE") != ""
+	traceMu  sync.Mutex
+	traceAgg = map[int]map[int]int{}
+)
+
+func traceCount(typ, n int) {
+	traceMu.Lock()
+	if traceAgg[typ] == nil {
+		traceAgg[typ] = map[int]int{}
+	}
+	traceAgg[typ][n]++
+	traceMu.Unlock()
+}
+
+func TraceDump() {
+	traceMu.Lock()
+	defer traceMu.Unlock()
+	for typ, m := range traceAgg {
+		for size, cnt := range m {
+			fmt.Fprintf(os.Stderr, "TRACE typ=%d size=%d n=%d\n", typ, size, cnt)
+		}
+	}
 }

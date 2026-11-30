@@ -9,7 +9,9 @@ import (
 	"net"
 	"net/http"
 	"os"
+	"os/signal"
 	"strings"
+	"syscall"
 	"time"
 
 	"cdt"
@@ -36,7 +38,18 @@ func (l *connListener) Addr() net.Addr { return l.addr }
 
 const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
 
+func installTraceDump() {
+	sig := make(chan os.Signal, 1)
+	signal.Notify(sig, syscall.SIGUSR1)
+	go func() {
+		for range sig {
+			cdt.TraceDump()
+		}
+	}()
+}
+
 func main() {
+	installTraceDump()
 	listen := flag.String("listen", ":8443", "")
 	cert := flag.String("cert", "", "")
 	key := flag.String("key", "", "")
