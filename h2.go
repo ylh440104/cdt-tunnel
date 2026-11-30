@@ -41,7 +41,7 @@ type h2Conn struct {
 }
 
 func settingsPayload() []byte {
-	params := [][2]uint32{{1, 65536}, {2, 0}, {3, 1000}, {4, 6291456}, {6, 262144}}
+	params := [][2]uint32{{1, 65536}, {2, 0}, {4, 6291456}, {6, 262144}}
 	b := make([]byte, 0, 6*len(params))
 	for _, p := range params {
 		var t [6]byte
