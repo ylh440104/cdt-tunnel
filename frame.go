@@ -160,7 +160,7 @@ func (s *Shaper) Wrap(f []byte) []byte {
 	pad := 0
 	if len(s.sizes) > 0 {
 		target := sampleSize(s.sizes)
-		if target > len(f) {
+		if target > len(f)+32 {
 			pad = target - len(f)
 		}
 	} else if s.PadMax > s.PadMin {
