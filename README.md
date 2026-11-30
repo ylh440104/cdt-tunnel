@@ -186,7 +186,7 @@ cdt/
 
 - 自实现 TLS 1.3 的 ServerHello 已按真实站点逐字段对齐：legacy_version、32 字节 session_id 回显、扩展顺序 key_share 在 supported_versions 之前、扩展数量与长度、密码套件**按客户端列表协商，优先 TLS_AES_256_GCM_SHA384**，与 OpenSSL / nginx 默认一致
 - 自实现 TLS 1.3 有 RFC 5869 HKDF 向量、ServerHello 结构、Go 客户端与 OpenSSL 客户端完整握手四组测试，但没有 KeyUpdate / session ticket / 0-RTT，也没有 RFC 8448 全流程向量
--  /  传输的 ALPN 只发 ，而真 Chrome 始终发 。要完全一致请用  或 
+- `ws` / `flv` 传输的 ALPN 只发 `http/1.1`，而真 Chrome 始终发 `h2, http/1.1`。要完全一致请用 `-transport h2` 或 `-transport quic`
 - SOCKS5 只支持 CONNECT 和 UDP ASSOCIATE，没有 BIND
 - 单条 TCP 连接内仍有队头阻塞（靠多连接缓解）
 - QUIC 传输已实现（`-quic`），但按丢包率自动切换尚未做，需手动选 `-transport quic`
