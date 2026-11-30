@@ -19,7 +19,7 @@ jobs:
       - name: test
         run: |
           set -o pipefail
-          go test -count=1 -v ./... 2>&1 | grep -E "UDP2 loopback|QUIC loopback|quic_bench|^---|^ok|^FAIL"
+          CDT_UDP2=1 go test -count=1 -v ./... 2>&1 | grep -E "UDP2 loopback|QUIC loopback|quic_bench|^---|^ok|^FAIL"
       - name: build arm64
         env:
           GOOS: linux

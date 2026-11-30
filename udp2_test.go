@@ -40,10 +40,25 @@ func TestUDP2Throughput(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Now()
-	n, err := io.CopyN(io.Discard, c, total)
-	if err != nil {
-		t.Fatalf("copy: %v", err)
+	type res struct {
+		n   int64
+		err error
 	}
+	done := make(chan res, 1)
+	go func() {
+		n, err := io.CopyN(io.Discard, c, total)
+		done <- res{n, err}
+	}()
+	var out res
+	select {
+	case out = <-done:
+	case <-time.After(20 * time.Second):
+		t.Fatalf("timeout: %s", c.(*u2conn).Stats())
+	}
+	if out.err != nil {
+		t.Fatalf("copy: %v after %d bytes (%s)", out.err, out.n, c.(*u2conn).Stats())
+	}
+	n := out.n
 	d := time.Since(start)
 	t.Logf("UDP2 loopback: %d bytes in %v = %.2f MB/s", n, d, float64(n)/(1<<20)/d.Seconds())
 	if err := <-srvErr; err != nil {

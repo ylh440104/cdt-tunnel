@@ -3,6 +3,7 @@ package cdt
 import (
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/rand"
 	"net"
 	"sync"
@@ -398,6 +399,16 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 			u.acked++
 		}
 	}
+}
+
+func (u *u2conn) Stats() string {
+	u.mu.Lock()
+	sent, wait, queued, acked, lost, rate := u.nextSeq, len(u.waiting), len(u.out)-u.outOff, u.acked, u.lost, u.rate
+	u.mu.Unlock()
+	u.rcvMu.Lock()
+	next, buf := u.rcvNext, len(u.rbuf)
+	u.rcvMu.Unlock()
+	return fmt.Sprintf("sent=%d wait=%d queued=%d acked=%d lost=%d rate=%.0fB/s rcvNext=%d rbuf=%d", sent, wait, queued, acked, lost, rate, next, buf)
 }
 
 func (u *u2conn) Read(p []byte) (int, error) {
