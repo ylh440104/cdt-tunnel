@@ -1,0 +1,446 @@
+package cdt
+
+import (
+	"encoding/binary"
+	"errors"
+	"math/rand"
+	"net"
+	"sync"
+	"time"
+)
+
+const (
+	u2Data     = 1
+	u2Ack      = 2
+	u2Hello    = 3
+	u2HelloAck = 4
+	u2Hdr      = 21
+	u2Seg      = 1200
+	u2Win      = 2048
+)
+
+type u2seg struct {
+	seq   uint32
+	data  []byte
+	sent  time.Time
+	tries int
+}
+
+type u2conn struct {
+	c      *net.UDPConn
+	remote *net.UDPAddr
+	id     uint32
+
+	mu      sync.Mutex
+	out     []byte
+	outOff  int
+	waiting map[uint32]*u2seg
+	nextSeq uint32
+	tokens  float64
+	rate    float64
+	maxRate float64
+	srtt    time.Duration
+	acked   int64
+	lost    int64
+
+	rcvMu   sync.Mutex
+	rcvNext uint32
+	rbuf    map[uint32][]byte
+
+	own     bool
+	deliver chan []byte
+	left    []byte
+	closed  chan struct{}
+	once    sync.Once
+	rdl     time.Time
+}
+
+func u2hdr(b []byte, typ byte, id, seq, ack uint32, bits uint64, n int) {
+	b[0] = typ
+	binary.BigEndian.PutUint32(b[1:], id)
+	binary.BigEndian.PutUint32(b[5:], seq)
+	binary.BigEndian.PutUint32(b[9:], ack)
+	binary.BigEndian.PutUint64(b[13:], bits)
+}
+
+type u2Listener struct {
+	c    *net.UDPConn
+	rate float64
+	ch   chan *u2conn
+}
+
+func ListenUDP2(addr string, mbps float64) (*u2Listener, error) {
+	a, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := net.ListenUDP("udp", a)
+	if err != nil {
+		return nil, err
+	}
+	c.SetReadBuffer(4 << 20)
+	c.SetWriteBuffer(4 << 20)
+	l := &u2Listener{c: c, rate: mbps, ch: make(chan *u2conn, 16)}
+	go l.loop()
+	return l, nil
+}
+
+func (l *u2Listener) Addr() net.Addr { return l.c.LocalAddr() }
+
+func (l *u2Listener) Accept() (Conn, error) {
+	c, ok := <-l.ch
+	if !ok {
+		return nil, errors.New("listener closed")
+	}
+	return c, nil
+}
+
+func (l *u2Listener) Close() error { return l.c.Close() }
+
+func (l *u2Listener) loop() {
+	buf := make([]byte, u2Seg+u2Hdr+64)
+	conns := map[uint32]*u2conn{}
+	for {
+		n, addr, err := l.c.ReadFromUDP(buf)
+		if err != nil {
+			return
+		}
+		if n < u2Hdr {
+			continue
+		}
+		typ := buf[0]
+		id := binary.BigEndian.Uint32(buf[1:])
+		if typ == u2Hello {
+			if _, ok := conns[id]; !ok {
+				nc := &u2conn{
+					c: l.c, remote: addr, id: id,
+					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{},
+					deliver: make(chan []byte, 256), closed: make(chan struct{}),
+					rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
+					srtt: 50 * time.Millisecond,
+				}
+				conns[id] = nc
+				go nc.pump()
+				select {
+				case l.ch <- nc:
+				default:
+				}
+				ack := make([]byte, u2Hdr)
+				u2hdr(ack, u2HelloAck, id, 0, 0, 0, 0)
+				l.c.WriteToUDP(ack, addr)
+			}
+			continue
+		}
+		if nc, ok := conns[id]; ok {
+			nc.feed(typ, buf[:n])
+		}
+	}
+}
+
+func DialUDP2(addr string, mbps float64) (Conn, error) {
+	a, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return nil, err
+	}
+	c, err := net.DialUDP("udp", nil, a)
+	if err != nil {
+		return nil, err
+	}
+	c.SetReadBuffer(4 << 20)
+	c.SetWriteBuffer(4 << 20)
+	id := rand.Uint32()
+	if id == 0 {
+		id = 1
+	}
+	nc := &u2conn{
+		c: c, remote: a, id: id,
+		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{},
+		deliver: make(chan []byte, 256), closed: make(chan struct{}),
+		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
+		srtt: 50 * time.Millisecond, own: true,
+	}
+	h := make([]byte, u2Hdr)
+	u2hdr(h, u2Hello, id, 0, 0, 0, 0)
+	for i := 0; i < 10; i++ {
+		c.Write(h)
+		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
+		b := make([]byte, 64)
+		n, err := c.Read(b)
+		if err == nil && n >= u2Hdr && b[0] == u2HelloAck {
+			c.SetReadDeadline(time.Time{})
+			nc.setup()
+			go nc.pump()
+			return nc, nil
+		}
+	}
+	c.Close()
+	return nil, errors.New("udp2 handshake failed")
+}
+
+func (u *u2conn) setup() {
+	u.maxRate = u.rate * 8
+	u.rate = u.rate
+}
+
+func (u *u2conn) pump() {
+	rbuf := make([]byte, u2Seg+u2Hdr+64)
+	if u.own {
+		go func() {
+			for {
+				n, err := u.c.Read(rbuf)
+				if err != nil {
+					select {
+					case <-u.closed:
+					default:
+						u.Close()
+					}
+					return
+				}
+				if n >= u2Hdr {
+					u.feed(rbuf[0], rbuf[:n])
+				}
+			}
+		}()
+	}
+
+	tk := time.NewTicker(500 * time.Microsecond)
+	rt := time.NewTicker(20 * time.Millisecond)
+	pr := time.NewTicker(500 * time.Millisecond)
+	defer tk.Stop()
+	defer rt.Stop()
+	defer pr.Stop()
+	last := time.Now()
+	var segs [u2Seg + u2Hdr]byte
+	for {
+		select {
+		case <-u.closed:
+			return
+		case <-tk.C:
+			now := time.Now()
+			dt := now.Sub(last).Seconds()
+			last = now
+			u.mu.Lock()
+			if u.rate > 0 {
+				u.tokens += u.rate * dt
+				if u.tokens > u.rate*0.05 {
+					u.tokens = u.rate * 0.05
+				}
+			}
+			for len(u.waiting) < u2Win && len(u.out)-u.outOff > 0 && u.tokens >= float64(u2Seg) {
+				n := len(u.out) - u.outOff
+				if n > u2Seg {
+					n = u2Seg
+				}
+				seq := u.nextSeq
+				u.nextSeq++
+				data := append([]byte(nil), u.out[u.outOff:u.outOff+n]...)
+				u.outOff += n
+				if u.outOff > 1<<20 && u.outOff*2 > len(u.out) {
+					u.out = append([]byte(nil), u.out[u.outOff:]...)
+					u.outOff = 0
+				}
+				u.waiting[seq] = &u2seg{seq: seq, data: data, sent: now}
+				u.tokens -= float64(n + u2Hdr)
+				u.mu.Unlock()
+				u2hdr(segs[:], u2Data, u.id, seq, u.rcvAck(), u.rcvBits(), n)
+				copy(segs[u2Hdr:], data)
+				u.c.Write(segs[:u2Hdr+n])
+				u.mu.Lock()
+			}
+			u.mu.Unlock()
+		case <-rt.C:
+			now := time.Now()
+			u.mu.Lock()
+			rto := u.srtt * 2
+			if rto < 30*time.Millisecond {
+				rto = 30 * time.Millisecond
+			}
+			if rto > time.Second {
+				rto = time.Second
+			}
+			for _, s := range u.waiting {
+				if now.Sub(s.sent) > rto {
+					s.tries++
+					s.sent = now
+					u.lost++
+					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+					copy(segs[u2Hdr:], s.data)
+					u.c.Write(segs[:u2Hdr+len(s.data)])
+				}
+			}
+			u.mu.Unlock()
+		case <-pr.C:
+			u.mu.Lock()
+			tot := u.acked + u.lost
+			if tot > 32 {
+				lr := float64(u.lost) / float64(tot)
+				if lr < 0.02 {
+					u.rate *= 1.15
+				} else if lr > 0.06 {
+					u.rate *= 0.92
+				}
+				if u.rate > u.maxRate {
+					u.rate = u.maxRate
+				}
+				if u.rate < 1e5 {
+					u.rate = 1e5
+				}
+			}
+			u.acked = 0
+			u.lost = 0
+			u.mu.Unlock()
+		}
+	}
+}
+
+func (u *u2conn) rcvAck() uint32 {
+	u.rcvMu.Lock()
+	defer u.rcvMu.Unlock()
+	if u.rcvNext == 0 {
+		return 0
+	}
+	return u.rcvNext - 1
+}
+
+func (u *u2conn) rcvBits() uint64 {
+	u.rcvMu.Lock()
+	defer u.rcvMu.Unlock()
+	var bits uint64
+	for i := uint32(1); i <= 64; i++ {
+		if u.rcvNext < i {
+			break
+		}
+		if _, ok := u.rbuf[u.rcvNext-i]; ok {
+			bits |= 1 << (i - 1)
+		}
+	}
+	return bits
+}
+
+func (u *u2conn) feed(typ byte, b []byte) {
+	if typ == u2Hello || typ == u2HelloAck {
+		return
+	}
+	seq := binary.BigEndian.Uint32(b[5:])
+	if typ == u2Ack {
+		u.onAck(seq, binary.BigEndian.Uint64(b[13:]))
+		return
+	}
+	ack := binary.BigEndian.Uint32(b[9:])
+	bits := binary.BigEndian.Uint64(b[13:])
+	u.onAck(ack, bits)
+
+	u.rcvMu.Lock()
+	if u.rcvNext == 0 {
+		u.rcvNext = 1
+	}
+	if seq < u.rcvNext {
+		u.rcvMu.Unlock()
+		return
+	}
+	if _, dup := u.rbuf[seq]; dup {
+		u.rcvMu.Unlock()
+		return
+	}
+	u.rbuf[seq] = append([]byte(nil), b[u2Hdr:]...)
+	var flush [][]byte
+	for {
+		d, ok := u.rbuf[u.rcvNext]
+		if !ok {
+			break
+		}
+		delete(u.rbuf, u.rcvNext)
+		u.rcvNext++
+		flush = append(flush, d)
+	}
+	u.rcvMu.Unlock()
+	for _, d := range flush {
+		select {
+		case u.deliver <- d:
+		case <-u.closed:
+			return
+		}
+	}
+	ab := make([]byte, u2Hdr)
+	u2hdr(ab, u2Ack, u.id, u.rcvAck(), 0, u.rcvBits(), 0)
+	u.c.Write(ab)
+}
+
+func (u *u2conn) onAck(ack uint32, bits uint64) {
+	u.mu.Lock()
+	defer u.mu.Unlock()
+	if s, ok := u.waiting[ack]; ok {
+		rtt := time.Since(s.sent)
+		if rtt > 0 {
+			u.srtt = u.srtt*7/8 + rtt/8
+		}
+		delete(u.waiting, ack)
+		u.acked++
+	}
+	for i := uint(0); i < 64; i++ {
+		if bits&(1<<i) == 0 {
+			continue
+		}
+		sq := ack - 1 - uint32(i)
+		if s, ok := u.waiting[sq]; ok {
+			rtt := time.Since(s.sent)
+			if rtt > 0 {
+				u.srtt = u.srtt*7/8 + rtt/8
+			}
+			delete(u.waiting, sq)
+			u.acked++
+		}
+	}
+}
+
+func (u *u2conn) Read(p []byte) (int, error) {
+	if len(u.left) > 0 {
+		n := copy(p, u.left)
+		u.left = u.left[n:]
+		return n, nil
+	}
+	var timeout <-chan time.Time
+	if !u.rdl.IsZero() {
+		d := time.Until(u.rdl)
+		if d <= 0 {
+			return 0, errors.New("timeout")
+		}
+		t := time.NewTimer(d)
+		defer t.Stop()
+		timeout = t.C
+	}
+	select {
+	case d := <-u.deliver:
+		n := copy(p, d)
+		if n < len(d) {
+			u.left = d[n:]
+		}
+		return n, nil
+	case <-timeout:
+		return 0, errors.New("timeout")
+	case <-u.closed:
+		return 0, errors.New("closed")
+	}
+}
+
+func (u *u2conn) Write(p []byte) (int, error) {
+	u.mu.Lock()
+	u.out = append(u.out, p...)
+	u.mu.Unlock()
+	return len(p), nil
+}
+
+func (u *u2conn) SetReadDeadline(t time.Time) error {
+	u.rdl = t
+	return nil
+}
+
+func (u *u2conn) Ping() error { return nil }
+
+func (u *u2conn) Close() error {
+	u.once.Do(func() {
+		close(u.closed)
+		u.c.Close()
+	})
+	return nil
+}
