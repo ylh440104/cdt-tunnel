@@ -396,6 +396,23 @@ func (u *u2conn) feed(typ byte, b []byte) {
 
 func (u *u2conn) onAck(ack uint32, bits uint64) {
 	u.mu.Lock()
+	if u2statsOn && u.dupAck < 20 {
+		var mn, mx uint32
+		first := true
+		for k := range u.waiting {
+			if first {
+				mn, mx, first = k, k, false
+				continue
+			}
+			if k < mn {
+				mn = k
+			}
+			if k > mx {
+				mx = k
+			}
+		}
+		log.Printf("u2ack got=%d bits=%x n=%d min=%d max=%d lastAck=%d", ack, bits, len(u.waiting), mn, mx, u.lastAck)
+	}
 	if s, ok := u.waiting[ack]; ok {
 		if s.tries == 0 {
 			u.sampleRTT(time.Since(s.first))
