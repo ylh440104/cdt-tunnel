@@ -216,7 +216,7 @@ func (s *Shaper) FrameChunk() int {
 		return 64 * 1024
 	}
 	if best > 1024 {
-		return best - 28
+		return best - 14
 	}
 	return best
 }
