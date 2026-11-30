@@ -21,7 +21,7 @@ const (
 	u2HelloAck = 4
 	u2Hdr      = 21
 	u2Seg      = 1316
-	u2Win      = 2048
+	u2Win      = 256
 )
 
 type u2seg struct {
@@ -269,7 +269,26 @@ func (u *u2conn) pump() {
 			if rto > time.Second {
 				rto = time.Second
 			}
+			budget := 8
+			if u.hiSack > u.lastAck {
+				for sq := u.lastAck + 1; sq <= u.hiSack && budget > 0; sq++ {
+					s, ok := u.waiting[sq]
+					if !ok {
+						continue
+					}
+					s.tries++
+					s.sent = now
+					u.lost++
+					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+					copy(segs[u2Hdr:], s.data)
+					u.send(segs[:u2Hdr+len(s.data)])
+					budget--
+				}
+			}
 			for _, s := range u.waiting {
+				if budget <= 0 {
+					break
+				}
 				if now.Sub(s.sent) > rto {
 					s.tries++
 					s.sent = now
@@ -277,6 +296,7 @@ func (u *u2conn) pump() {
 					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
 					copy(segs[u2Hdr:], s.data)
 					u.send(segs[:u2Hdr+len(s.data)])
+					budget--
 				}
 			}
 			u.mu.Unlock()
