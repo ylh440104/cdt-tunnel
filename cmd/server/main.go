@@ -34,6 +34,8 @@ func (l *connListener) Accept() (net.Conn, error) {
 func (l *connListener) Close() error   { return nil }
 func (l *connListener) Addr() net.Addr { return l.addr }
 
+const h2Preface = "PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n"
+
 func main() {
 	listen := flag.String("listen", ":8443", "")
 	cert := flag.String("cert", "", "")
@@ -259,20 +261,27 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		alpn = ts.ConnectionState().NegotiatedProtocol
 	}
 	if alpn == "h2" {
-		conn, err := cdt.AcceptH2(tc, bufio.NewReader(tc), flvPath, func(tok string) bool {
-			return cdt.CheckAndMarkToken(sec, tok, remoteIP(c))
-		})
-		if err != nil {
-			tc.Close()
+		br := bufio.NewReader(tc)
+		tc.SetReadDeadline(time.Now().Add(10 * time.Second))
+		p, _ := br.Peek(len(h2Preface))
+		tc.SetReadDeadline(time.Time{})
+		if string(p) == h2Preface {
+			conn, err := cdt.AcceptH2(tc, br, flvPath, func(tok string) bool {
+				return cdt.CheckAndMarkToken(sec, tok, remoteIP(c))
+			})
+			if err != nil {
+				tc.Close()
+				return
+			}
+			s, err := cdt.NewSession(conn, sh, sec, false)
+			if err != nil {
+				return
+			}
+			go keepalive(s)
+			cdt.Relay(s)
 			return
 		}
-		s, err := cdt.NewSession(conn, sh, sec, false)
-		if err != nil {
-			return
-		}
-		go keepalive(s)
-		cdt.Relay(s)
-		return
+		tc = &cdt.PeekConn{Reader: br, Conn: tc}
 	}
 	select {
 	case ch <- tc:

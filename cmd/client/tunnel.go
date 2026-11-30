@@ -65,10 +65,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	} else if sni == "" {
 		sni = host
 	}
-	protos := []string{"http/1.1"}
-	if cfg.transport == "h2" {
-		protos = []string{"h2", "http/1.1"}
-	}
+	protos := []string{"h2", "http/1.1"}
 	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
 	if err != nil {
 		raw.Close()

@@ -1,6 +1,7 @@
 package cdt
 
 import (
+	"bufio"
 	"io"
 	"time"
 )
@@ -50,4 +51,13 @@ func (s *wsStream) SetReadDeadline(t time.Time) error {
 
 func (s *wsStream) Ping() error {
 	return s.w.WriteControl(opPing, nil)
+}
+
+type PeekConn struct {
+	*bufio.Reader
+	net.Conn
+}
+
+func (p *PeekConn) Read(b []byte) (int, error) {
+	return p.Reader.Read(b)
 }
