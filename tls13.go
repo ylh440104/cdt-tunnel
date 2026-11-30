@@ -67,14 +67,18 @@ func hkdfExpandOnly(prk, info []byte, n int) []byte {
 	return out[:n]
 }
 
-func expandLabel(secret []byte, label string, ctx []byte, n int) []byte {
+func labelHeader(n int, label string, ctx []byte) []byte {
 	full := "tls13 " + label
 	hdr := make([]byte, 0, 4+len(full)+len(ctx))
 	hdr = append(hdr, byte(n>>8), byte(n), byte(len(full)))
 	hdr = append(hdr, full...)
 	hdr = append(hdr, byte(len(ctx)))
 	hdr = append(hdr, ctx...)
-	return hkdfExpandOnly(secret, hdr, n)
+	return hdr
+}
+
+func expandLabel(secret []byte, label string, ctx []byte, n int) []byte {
+	return hkdfExpandOnly(secret, labelHeader(n, label, ctx), n)
 }
 
 func deriveSecret(secret []byte, label string, transcript []byte) []byte {
