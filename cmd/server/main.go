@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"crypto/tls"
 	"flag"
 	"io"
@@ -52,6 +53,7 @@ func main() {
 	peer := flag.String("peer", "", "")
 	sniAllow := flag.String("sni-allow", "", "")
 	allowAny := flag.Bool("allow-any-sni", false, "")
+	h2 := flag.Bool("h2", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 5000, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
@@ -76,10 +78,14 @@ func main() {
 	if err != nil && !*plain {
 		log.Fatal(err)
 	}
+	nextProtos := []string{"http/1.1"}
+	if *h2 {
+		nextProtos = []string{"h2", "http/1.1"}
+	}
 	tcfg := &tls.Config{
 		Certificates: []tls.Certificate{crt},
 		MinVersion:   tls.VersionTLS13,
-		NextProtos:   []string{"http/1.1"},
+		NextProtos:   nextProtos,
 	}
 	sec := []byte(*secret)
 	allow := splitCSV(*sniAllow)
@@ -169,12 +175,12 @@ func main() {
 		}
 		go func(c net.Conn, ip string) {
 			defer lim.release(ip)
-			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs)
+			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv)
 		}(c, ip)
 	}
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -194,6 +200,22 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		return
 	}
 	c.SetDeadline(time.Time{})
+	if tc.ConnectionState().NegotiatedProtocol == "h2" {
+		conn, err := cdt.AcceptH2(tc, bufio.NewReader(tc), flvPath, func(tok string) bool {
+			return cdt.CheckAndMarkToken(sec, tok, remoteIP(c))
+		})
+		if err != nil {
+			tc.Close()
+			return
+		}
+		s, err := cdt.NewSession(conn, sh, sec, false)
+		if err != nil {
+			return
+		}
+		go keepalive(s)
+		cdt.Relay(s)
+		return
+	}
 	select {
 	case ch <- tc:
 	default:

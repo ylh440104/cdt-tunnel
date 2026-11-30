@@ -56,8 +56,14 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	}
 	raw.SetDeadline(time.Time{})
 	var tr cdt.Conn
-	if cfg.transport == "flv" {
-		c, err := cdt.DialFLV(uc, sni, cfg.flvPath+"?token="+url.QueryEscape(cdt.MakeToken([]byte(cfg.secret))))
+	if cfg.transport == "flv" || cfg.transport == "h2" {
+		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeToken([]byte(cfg.secret)))
+		var c cdt.Conn
+		if cfg.transport == "h2" {
+			c, err = cdt.DialH2(uc, sni, target)
+		} else {
+			c, err = cdt.DialFLV(uc, sni, target)
+		}
 		if err != nil {
 			uc.Close()
 			return nil, err
