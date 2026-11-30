@@ -408,8 +408,8 @@ func (st *Stream) Write(p []byte) (int, error) {
 	total := 0
 	for len(p) > 0 {
 		n := len(p)
-		if n > maxChunk {
-			n = maxChunk
+		if lim := st.s.sha.FrameChunk(); n > lim {
+			n = lim
 		}
 		st.mu.Lock()
 		for st.win < int32(n) && !st.closed {

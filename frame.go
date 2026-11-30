@@ -200,3 +200,20 @@ func (s *Shaper) jitter() {
 	}
 	time.Sleep(time.Duration(randInt(s.JitterMs)) * time.Millisecond)
 }
+
+func (s *Shaper) FrameChunk() int {
+	if s == nil {
+		return 64 * 1024
+	}
+	s.once.Do(s.setup)
+	best := 0
+	for _, c := range s.sizes {
+		if c.size > best {
+			best = c.size
+		}
+	}
+	if best < 256 || best > 64*1024 {
+		return 64 * 1024
+	}
+	return best
+}
