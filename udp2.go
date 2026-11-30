@@ -243,7 +243,7 @@ func (u *u2conn) pump() {
 				u.mu.Unlock()
 				u2hdr(segs[:], u2Data, u.id, seq, u.rcvAck(), u.rcvBits(), n)
 				copy(segs[u2Hdr:], data)
-				u.c.Write(segs[:u2Hdr+n])
+				u.send(segs[:u2Hdr+n])
 				u.mu.Lock()
 			}
 			u.mu.Unlock()
@@ -264,7 +264,7 @@ func (u *u2conn) pump() {
 					u.lost++
 					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
 					copy(segs[u2Hdr:], s.data)
-					u.c.Write(segs[:u2Hdr+len(s.data)])
+					u.send(segs[:u2Hdr+len(s.data)])
 				}
 			}
 			u.mu.Unlock()
@@ -290,6 +290,14 @@ func (u *u2conn) pump() {
 			u.mu.Unlock()
 		}
 	}
+}
+
+func (u *u2conn) send(b []byte) {
+	if u.own {
+		u.c.Write(b)
+		return
+	}
+	u.c.WriteToUDP(b, u.remote)
 }
 
 func (u *u2conn) rcvAck() uint32 {
@@ -362,7 +370,7 @@ func (u *u2conn) feed(typ byte, b []byte) {
 	}
 	ab := make([]byte, u2Hdr)
 	u2hdr(ab, u2Ack, u.id, u.rcvAck(), 0, u.rcvBits(), 0)
-	u.c.Write(ab)
+	u.send(ab)
 }
 
 func (u *u2conn) onAck(ack uint32, bits uint64) {

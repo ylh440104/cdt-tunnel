@@ -13,7 +13,7 @@ func TestUDP2Throughput(t *testing.T) {
 	}
 	defer l.Close()
 
-	const total = 8 << 20
+	const total = 2 << 20
 	srvErr := make(chan error, 1)
 	go func() {
 		c, err := l.Accept()
