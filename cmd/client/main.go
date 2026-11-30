@@ -20,6 +20,7 @@ func main() {
 	secretFile := flag.String("secret-file", "", "")
 	pin := flag.String("pin", "", "")
 	tofu := flag.String("tofu", "", "")
+	cdn := flag.Bool("cdn", false, "")
 	socksUser := flag.String("socks-user", "", "")
 	socksPass := flag.String("socks-pass", "", "")
 	conns := flag.Int("conns", 4, "")
@@ -45,7 +46,7 @@ func main() {
 			*secret = strings.TrimSpace(string(b))
 		}
 	}
-	if *pin == "" && *tofu == "" {
+	if *pin == "" && *tofu == "" && !*cdn {
 		log.Println("cdt: refusing to start without -pin or -tofu (mitm protection)")
 		return
 	}
@@ -64,6 +65,7 @@ func main() {
 		secret:     *secret,
 		pin:        *pin,
 		tofu:       *tofu,
+		cdn:        *cdn,
 		socksUser:  *socksUser,
 		socksPass:  *socksPass,
 		conns:      *conns,

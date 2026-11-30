@@ -14,6 +14,7 @@ type config struct {
 	secret     string
 	pin        string
 	tofu       string
+	cdn        bool
 	socksUser  string
 	socksPass  string
 	conns      int

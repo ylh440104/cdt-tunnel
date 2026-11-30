@@ -55,8 +55,8 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	uc := utls.UClient(raw, &utls.Config{
 		ServerName:            sni,
 		NextProtos:            protos,
-		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: loadPin(cfg.pin, cfg.tofu).verify,
+		InsecureSkipVerify:    !cfg.cdn,
+		VerifyPeerCertificate: verifyHook(cfg),
 	}, utls.HelloCustom)
 	if err := uc.ApplyPreset(&spec); err != nil {
 		raw.Close()
@@ -156,4 +156,10 @@ func (p *pinStore) verify(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		return errors.New("cdt: pin mismatch")
 	}
 	return nil
+}
+func verifyHook(cfg config) func([][]byte, [][]*x509.Certificate) error {
+	if cfg.cdn {
+		return nil
+	}
+	return loadPin(cfg.pin, cfg.tofu).verify
 }
