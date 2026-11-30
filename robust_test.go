@@ -21,7 +21,7 @@ func TestDecodeFrameGarbage(t *testing.T) {
 }
 
 func TestUnwrapGarbage(t *testing.T) {
-	sh := &Shaper{Profile: "video"}
+	sh := &Shaper{PadMin: 64, PadMax: 512}
 	for i := 0; i < 2000; i++ {
 		sh.Unwrap(randomBuf(i % 64))
 	}
