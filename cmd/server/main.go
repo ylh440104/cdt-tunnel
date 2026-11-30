@@ -86,7 +86,10 @@ func main() {
 				raw.Close()
 				return
 			}
-			s := cdt.NewSession(conn, sh)
+			s, err := cdt.NewSession(conn, sh, sec, false)
+			if err != nil {
+				return
+			}
 			go keepalive(s)
 			cdt.Relay(s)
 			return
