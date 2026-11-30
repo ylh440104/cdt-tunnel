@@ -184,11 +184,11 @@ cdt/
 
 ## 已知限制
 
-- 自实现 TLS 1.3（`-owntls`）的**密码套件固定为 TLS_AES_128_GCM_SHA256**，与 nginx/OpenSSL 默认偏好的 AES-256-GCM 不同；扩展顺序已对齐。要完全对齐需要把整个密钥调度参数化支持 SHA-384
-- 自实现 TLS 1.3 有 RFC 5869 HKDF 向量、ServerHello 结构、Go 客户端完整握手三组测试，但没有 KeyUpdate / session ticket / 0-RTT，也没有 RFC 8448 全流程向量
+- 自实现 TLS 1.3 的 ServerHello 已按真实站点逐字段对齐：legacy_version、32 字节 session_id 回显、扩展顺序 key_share 在 supported_versions 之前、扩展数量与长度、密码套件**按客户端列表协商，优先 TLS_AES_256_GCM_SHA384**，与 OpenSSL / nginx 默认一致
+- 自实现 TLS 1.3 有 RFC 5869 HKDF 向量、ServerHello 结构、Go 客户端与 OpenSSL 客户端完整握手四组测试，但没有 KeyUpdate / session ticket / 0-RTT，也没有 RFC 8448 全流程向量
 - SOCKS5 只支持 CONNECT 和 UDP ASSOCIATE，没有 BIND
 - 单条 TCP 连接内仍有队头阻塞（靠多连接缓解）
-- 没有 QUIC 传输（弱网表现不如 hysteria2）
+- QUIC 传输已实现（`-quic`），但按丢包率自动切换尚未做，需手动选 `-transport quic`
 
 ## 合规
 
