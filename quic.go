@@ -4,10 +4,17 @@ import (
 	"context"
 	"crypto/tls"
 	"crypto/x509"
+	"os"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
 )
+
+func init() {
+	if os.Getenv("CDT_BRUTAL") == "" {
+		os.Setenv("CDT_BRUTAL", "1")
+	}
+}
 
 type quicConn struct {
 	s quic.Stream

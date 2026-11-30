@@ -1,0 +1,100 @@
+package congestion
+
+import (
+	"os"
+	"strconv"
+	"time"
+
+	"github.com/quic-go/quic-go/internal/protocol"
+	"github.com/quic-go/quic-go/internal/utils"
+)
+
+const brutalMinWindowPackets = 32
+
+type brutalSender struct {
+	rttStats        *utils.RTTStats
+	clock           Clock
+	rate            protocol.ByteCount
+	maxDatagramSize protocol.ByteCount
+}
+
+var (
+	_ SendAlgorithm               = &brutalSender{}
+	_ SendAlgorithmWithDebugInfos = &brutalSender{}
+)
+
+func brutalRate() protocol.ByteCount {
+	v := os.Getenv("CDT_RATE_BPS")
+	if v == "" {
+		return 6250000
+	}
+	n, err := strconv.ParseInt(v, 10, 64)
+	if err != nil || n <= 0 {
+		return 6250000
+	}
+	return protocol.ByteCount(n)
+}
+
+func NewBrutalSender(rttStats *utils.RTTStats, maxDatagramSize protocol.ByteCount) *brutalSender {
+	if maxDatagramSize == 0 {
+		maxDatagramSize = protocol.ByteCount(protocol.InitialPacketSize)
+	}
+	return &brutalSender{
+		rttStats:        rttStats,
+		clock:           DefaultClock{},
+		rate:            brutalRate(),
+		maxDatagramSize: maxDatagramSize,
+	}
+}
+
+func (b *brutalSender) window() protocol.ByteCount {
+	rtt := b.rttStats.SmoothedRTT()
+	if rtt <= 0 {
+		rtt = 100 * time.Millisecond
+	}
+	if rtt > 200*time.Millisecond {
+		rtt = 200 * time.Millisecond
+	}
+	w := protocol.ByteCount(float64(b.rate) * rtt.Seconds())
+	min := b.maxDatagramSize * brutalMinWindowPackets
+	if w < min {
+		w = min
+	}
+	if b.maxDatagramSize > 0 {
+		w -= w % b.maxDatagramSize
+	}
+	return w
+}
+
+func (b *brutalSender) TimeUntilSend(protocol.ByteCount) time.Time { return time.Time{} }
+
+func (b *brutalSender) HasPacingBudget(time.Time) bool { return true }
+
+func (b *brutalSender) OnPacketSent(time.Time, protocol.ByteCount, protocol.PacketNumber, protocol.ByteCount, bool) {
+}
+
+func (b *brutalSender) CanSend(bytesInFlight protocol.ByteCount) bool {
+	return bytesInFlight < b.window()
+}
+
+func (b *brutalSender) MaybeExitSlowStart() {}
+
+func (b *brutalSender) OnPacketAcked(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount, time.Time) {
+}
+
+func (b *brutalSender) OnCongestionEvent(protocol.PacketNumber, protocol.ByteCount, protocol.ByteCount) {
+}
+
+func (b *brutalSender) OnRetransmissionTimeout(bool) {}
+
+func (b *brutalSender) SetMaxDatagramSize(s protocol.ByteCount) {
+	if s > 0 {
+		b.maxDatagramSize = s
+	}
+}
+
+func (b *brutalSender) InSlowStart() bool { return false }
+
+func (b *brutalSender) InRecovery() bool { return false }
+
+func (b *brutalSender) GetCongestionWindow() protocol.ByteCount { return b.window() }
