@@ -105,7 +105,7 @@ func MergeSNI(groups ...[]string) []string {
 
 func ProbeSNI(domains []string, alpn string, budget time.Duration, conc int) []string {
 	if conc <= 0 {
-		conc = 16
+		conc = 8
 	}
 	deadline := time.Now().Add(budget)
 	var mu sync.Mutex
