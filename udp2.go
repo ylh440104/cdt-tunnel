@@ -23,6 +23,7 @@ const (
 type u2seg struct {
 	seq   uint32
 	data  []byte
+	first time.Time
 	sent  time.Time
 	tries int
 }
@@ -41,6 +42,10 @@ type u2conn struct {
 	rate    float64
 	maxRate float64
 	srtt    time.Duration
+	rttvar  time.Duration
+	dupAck  uint32
+	lastAck uint32
+	hiSack  uint32
 	acked   int64
 	lost    int64
 
@@ -118,7 +123,7 @@ func (l *u2Listener) loop() {
 					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
 					deliver: make(chan []byte, 256), closed: make(chan struct{}),
 					rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
-					srtt: 50 * time.Millisecond,
+					srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
 				}
 				conns[id] = nc
 				go nc.pump()
@@ -158,7 +163,7 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
 		deliver: make(chan []byte, 256), closed: make(chan struct{}),
 		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
-		srtt: 50 * time.Millisecond, own: true,
+		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, own: true,
 	}
 	h := make([]byte, u2Hdr)
 	u2hdr(h, u2Hello, id, 0, 0, 0, 0)
@@ -239,7 +244,7 @@ func (u *u2conn) pump() {
 					u.out = append([]byte(nil), u.out[u.outOff:]...)
 					u.outOff = 0
 				}
-				u.waiting[seq] = &u2seg{seq: seq, data: data, sent: now}
+				u.waiting[seq] = &u2seg{seq: seq, data: data, sent: now, first: now}
 				u.tokens -= float64(n + u2Hdr)
 				u.mu.Unlock()
 				u2hdr(segs[:], u2Data, u.id, seq, u.rcvAck(), u.rcvBits(), n)
@@ -251,7 +256,7 @@ func (u *u2conn) pump() {
 		case <-rt.C:
 			now := time.Now()
 			u.mu.Lock()
-			rto := u.srtt * 2
+			rto := u.srtt + 4*u.rttvar
 			if rto < 30*time.Millisecond {
 				rto = 30 * time.Millisecond
 			}
@@ -271,21 +276,6 @@ func (u *u2conn) pump() {
 			u.mu.Unlock()
 		case <-pr.C:
 			u.mu.Lock()
-			tot := u.acked + u.lost
-			if tot > 32 {
-				lr := float64(u.lost) / float64(tot)
-				if lr < 0.02 {
-					u.rate *= 1.15
-				} else if lr > 0.06 {
-					u.rate *= 0.92
-				}
-				if u.rate > u.maxRate {
-					u.rate = u.maxRate
-				}
-				if u.rate < 1e5 {
-					u.rate = 1e5
-				}
-			}
 			u.acked = 0
 			u.lost = 0
 			u.mu.Unlock()
@@ -314,12 +304,9 @@ func (u *u2conn) rcvBits() uint64 {
 	u.rcvMu.Lock()
 	defer u.rcvMu.Unlock()
 	var bits uint64
-	for i := uint32(1); i <= 64; i++ {
-		if u.rcvNext < i {
-			break
-		}
-		if _, ok := u.rbuf[u.rcvNext-i]; ok {
-			bits |= 1 << (i - 1)
+	for i := uint32(0); i < 64; i++ {
+		if _, ok := u.rbuf[u.rcvNext+i]; ok {
+			bits |= 1 << i
 		}
 	}
 	return bits
@@ -376,29 +363,69 @@ func (u *u2conn) feed(typ byte, b []byte) {
 
 func (u *u2conn) onAck(ack uint32, bits uint64) {
 	u.mu.Lock()
-	defer u.mu.Unlock()
 	if s, ok := u.waiting[ack]; ok {
-		rtt := time.Since(s.sent)
-		if rtt > 0 {
-			u.srtt = u.srtt*7/8 + rtt/8
+		if s.tries == 0 {
+			u.sampleRTT(time.Since(s.first))
 		}
 		delete(u.waiting, ack)
 		u.acked++
 	}
+	hi := ack
 	for i := uint(0); i < 64; i++ {
 		if bits&(1<<i) == 0 {
 			continue
 		}
-		sq := ack - 1 - uint32(i)
+		sq := ack + 1 + uint32(i)
+		if sq > hi {
+			hi = sq
+		}
 		if s, ok := u.waiting[sq]; ok {
-			rtt := time.Since(s.sent)
-			if rtt > 0 {
-				u.srtt = u.srtt*7/8 + rtt/8
+			if s.tries == 0 {
+				u.sampleRTT(time.Since(s.first))
 			}
 			delete(u.waiting, sq)
 			u.acked++
 		}
 	}
+	if hi > u.hiSack {
+		u.hiSack = hi
+	}
+	if ack == u.lastAck && u.hiSack > ack {
+		u.dupAck++
+	} else if ack > u.lastAck {
+		u.lastAck = ack
+		u.dupAck = 0
+	}
+	if u.dupAck >= 3 && u.hiSack > ack {
+		for sq := ack + 1; sq <= u.hiSack; sq++ {
+			s, ok := u.waiting[sq]
+			if !ok {
+				continue
+			}
+			s.tries++
+			s.sent = time.Now()
+			u.lost++
+			b := make([]byte, u2Hdr+len(s.data))
+			u2hdr(b, u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+			copy(b[u2Hdr:], s.data)
+			u.send(b)
+			break
+		}
+		u.dupAck = 0
+	}
+	u.mu.Unlock()
+}
+
+func (u *u2conn) sampleRTT(r time.Duration) {
+	if r <= 0 {
+		return
+	}
+	d := u.srtt - r
+	if d < 0 {
+		d = -d
+	}
+	u.rttvar = u.rttvar*3/4 + d/4
+	u.srtt = u.srtt*7/8 + r/8
 }
 
 func (u *u2conn) Stats() string {
