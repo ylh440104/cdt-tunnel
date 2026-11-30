@@ -114,7 +114,7 @@ func (l *u2Listener) loop() {
 			if _, ok := conns[id]; !ok {
 				nc := &u2conn{
 					c: l.c, remote: addr, id: id,
-					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{},
+					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
 					deliver: make(chan []byte, 256), closed: make(chan struct{}),
 					rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
 					srtt: 50 * time.Millisecond,
@@ -154,7 +154,7 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 	}
 	nc := &u2conn{
 		c: c, remote: a, id: id,
-		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{},
+		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
 		deliver: make(chan []byte, 256), closed: make(chan struct{}),
 		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
 		srtt: 50 * time.Millisecond, own: true,
