@@ -117,7 +117,8 @@ func (l *u2Listener) loop() {
 	for {
 		n, addr, err := l.c.ReadFromUDP(buf)
 		if err != nil {
-			return
+			time.Sleep(2 * time.Millisecond)
+			continue
 		}
 		if n < u2Hdr {
 			continue
