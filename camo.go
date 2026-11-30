@@ -4,6 +4,7 @@ import (
 	"net/http"
 	"net/http/httputil"
 	"net/url"
+	"strings"
 )
 
 type Camo struct {
@@ -30,6 +31,16 @@ func (c *Camo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	h.Set("Referrer-Policy", "no-referrer-when-downgrade")
 	if c.up != nil {
 		c.up.ServeHTTP(w, r)
+		return
+	}
+	if strings.HasPrefix(r.URL.Path, "/api/") {
+		h.Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/status" {
+			w.Write([]byte(`{"status":"ok","uptime":86400}`))
+			return
+		}
+		w.WriteHeader(http.StatusUnauthorized)
+		w.Write([]byte(`{"error":"unauthorized"}`))
 		return
 	}
 	switch r.URL.Path {

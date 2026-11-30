@@ -13,6 +13,7 @@ type config struct {
 	flvPath    string
 	secret     string
 	pin        string
+	tofu       string
 	conns      int
 	padMin     int
 	padMax     int

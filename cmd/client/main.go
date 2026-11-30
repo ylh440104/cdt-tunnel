@@ -16,6 +16,7 @@ func main() {
 	flvPath := flag.String("flv-path", "/live/stream.flv", "")
 	secret := flag.String("secret", "", "")
 	pin := flag.String("pin", "", "")
+	tofu := flag.String("tofu", "", "")
 	conns := flag.Int("conns", 4, "")
 	padMin := flag.Int("pad-min", 0, "")
 	padMax := flag.Int("pad-max", 0, "")
@@ -32,6 +33,10 @@ func main() {
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
 
+	if *pin == "" && *tofu == "" {
+		log.Println("cdt: refusing to start without -pin or -tofu (mitm protection)")
+		return
+	}
 	if *secret == "" || *server == "" {
 		log.Println("cdt: -server and -secret are required")
 		return
@@ -46,6 +51,7 @@ func main() {
 		flvPath:    *flvPath,
 		secret:     *secret,
 		pin:        *pin,
+		tofu:       *tofu,
 		conns:      *conns,
 		padMin:     *padMin,
 		padMax:     *padMax,

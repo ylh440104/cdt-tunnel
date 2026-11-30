@@ -18,6 +18,7 @@ const (
 
 type Session struct {
 	conn     Conn
+	enc      *codec
 	sha      *Shaper
 	mu       sync.Mutex
 	streams  map[uint16]*Stream
@@ -31,8 +32,19 @@ type Session struct {
 	retired  bool
 }
 
-func NewSession(c Conn, sh *Shaper) *Session {
+func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error) {
+	c2s, s2c, err := exchange(c, secret, client)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	enc, err := newCodec(c2s, s2c, client)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
 	s := &Session{
+		enc:      enc,
 		conn:     c,
 		sha:      sh,
 		streams:  make(map[uint16]*Stream, 64),
@@ -41,7 +53,7 @@ func NewSession(c Conn, sh *Shaper) *Session {
 		closed:   make(chan struct{}),
 	}
 	go s.readLoop()
-	return s
+	return s, nil
 }
 
 func (s *Session) Closed() <-chan struct{} {
@@ -82,7 +94,7 @@ func (s *Session) send(f frame) error {
 		return io.ErrClosedPipe
 	default:
 	}
-	b := s.sha.Wrap(encodeFrame(f))
+	b := s.sha.Wrap(s.enc.seal(encodeFrame(f)))
 	s.sha.Wait(len(b))
 	_, err := s.conn.Write(b)
 	if err == nil && s.budget > 0 {
@@ -142,7 +154,11 @@ func (s *Session) readFrame() (frame, error) {
 	if n == 0 {
 		return frame{}, errShortFrame
 	}
-	return decodeFrame(buf[pad:])
+	plain, err := s.enc.open(buf[pad:])
+	if err != nil {
+		return frame{}, err
+	}
+	return decodeFrame(plain)
 }
 
 func (s *Session) handle(f frame) {

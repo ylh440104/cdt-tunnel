@@ -7,6 +7,9 @@ import (
 	"errors"
 	"net"
 	"net/url"
+	"os"
+	"strings"
+	"sync"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -35,7 +38,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		ServerName:            sni,
 		NextProtos:            []string{"h2", "http/1.1"},
 		InsecureSkipVerify:    true,
-		VerifyPeerCertificate: pinVerifier(cfg.pin),
+		VerifyPeerCertificate: loadPin(cfg.pin, cfg.tofu).verify,
 	}, utls.HelloChrome_Auto)
 	if err := uc.BuildHandshakeState(); err != nil {
 		raw.Close()
@@ -68,31 +71,58 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		}
 		tr = cdt.NewWSStream(ws)
 	}
-	sess := cdt.NewSession(tr, &cdt.Shaper{
+	sess, err := cdt.NewSession(tr, &cdt.Shaper{
 		PadMin:   cfg.padMin,
 		PadMax:   cfg.padMax,
 		JitterMs: cfg.jitter,
 		Profile:  cfg.profile,
 		Rate:     cfg.rate,
-	})
+	}, []byte(cfg.secret), true)
+	if err != nil {
+		return nil, err
+	}
 	if cfg.budget > 0 {
 		sess.SetBudget(cfg.budget)
 	}
 	return sess, nil
 }
 
-func pinVerifier(pin string) func([][]byte, [][]*x509.Certificate) error {
-	return func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
-		if pin == "" {
-			return nil
+type pinStore struct {
+	mu   sync.Mutex
+	pin  string
+	path string
+}
+
+func loadPin(pin, path string) *pinStore {
+	p := &pinStore{pin: pin, path: path}
+	if p.pin == "" && path != "" {
+		if b, err := os.ReadFile(path); err == nil {
+			p.pin = strings.TrimSpace(string(b))
 		}
-		if len(rawCerts) == 0 {
-			return errors.New("cdt: no peer certificate")
+	}
+	return p
+}
+
+func (p *pinStore) verify(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+	if len(rawCerts) == 0 {
+		return errors.New("cdt: no peer certificate")
+	}
+	sum := sha256.Sum256(rawCerts[0])
+	got := hex.EncodeToString(sum[:])
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.pin == "" {
+		if p.path == "" {
+			return errors.New("cdt: -pin or -tofu is required")
 		}
-		sum := sha256.Sum256(rawCerts[0])
-		if hex.EncodeToString(sum[:]) != pin {
-			return errors.New("cdt: pin mismatch")
+		if err := os.WriteFile(p.path, []byte(got+"\n"), 0600); err != nil {
+			return err
 		}
+		p.pin = got
 		return nil
 	}
+	if got != p.pin {
+		return errors.New("cdt: pin mismatch")
+	}
+	return nil
 }

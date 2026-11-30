@@ -63,7 +63,7 @@ func main() {
 	}
 	tcfg := &tls.Config{
 		Certificates: []tls.Certificate{crt},
-		MinVersion:   tls.VersionTLS12,
+		MinVersion:   tls.VersionTLS13,
 		NextProtos:   []string{"http/1.1"},
 	}
 	sec := []byte(*secret)
@@ -71,7 +71,7 @@ func main() {
 	page := cdt.NewCamo(*camo)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == *flv && cdt.CheckToken(sec, r.URL.Query().Get("token")) {
+		if r.URL.Path == *flv && cdt.CheckAndMarkToken(sec, r.URL.Query().Get("token")) {
 			hj, ok := w.(http.Hijacker)
 			if !ok {
 				return
@@ -92,12 +92,15 @@ func main() {
 			return
 		}
 		up := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
-		if r.URL.Path == *mask && up && cdt.CheckToken(sec, r.Header.Get("Sec-WebSocket-Protocol")) {
+		if r.URL.Path == *mask && up && cdt.CheckAndMarkToken(sec, r.Header.Get("Sec-WebSocket-Protocol")) {
 			ws, err := cdt.AcceptWS(w, r)
 			if err != nil {
 				return
 			}
-			s := cdt.NewSession(cdt.NewWSStream(ws), sh)
+			s, err := cdt.NewSession(cdt.NewWSStream(ws), sh, sec, false)
+			if err != nil {
+				return
+			}
 			go keepalive(s)
 			cdt.Relay(s)
 			return
