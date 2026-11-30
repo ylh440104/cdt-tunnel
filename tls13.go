@@ -343,6 +343,34 @@ func hmacSHA256(key, data []byte) []byte {
 
 func ecdhCurve() ecdh.Curve { return ecdh.X25519() }
 
+func buildServerHello(sid, srvPub []byte, ciphers []uint16) []byte {
+	var body []byte
+	body = append(body, 3, 3)
+	rnd := make([]byte, 32)
+	rand.Read(rnd)
+	body = append(body, rnd...)
+	body = append(body, byte(len(sid)))
+	body = append(body, sid...)
+	cs := uint16(tls13AES128)
+	for _, c := range ciphers {
+		if c == tls13AES256 {
+			cs = tls13AES256
+			break
+		}
+	}
+	body = append(body, byte(cs>>8), byte(cs&0xff))
+	body = append(body, 0)
+	var exts []byte
+	exts = append(exts, 0, 51, 0, 36, 0, 29, 0, 32)
+	exts = append(exts, srvPub...)
+	exts = append(exts, 0, 43, 0, 2, 3, 4)
+	body = append(body, byte(len(exts)>>8), byte(len(exts)))
+	body = append(body, exts...)
+	var sh []byte
+	hsHeader(tlsHsServerHello, body, &sh)
+	return sh
+}
+
 func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []string) (*tls13Conn, error) {
 	info, err := parseCH13(head)
 	if err != nil {
@@ -375,31 +403,7 @@ func HandshakeTLS13(c net.Conn, head []byte, cert tls.Certificate, wantALPN []st
 	}
 	srvPub := priv.PublicKey().Bytes()
 
-	var shBody []byte
-	shBody = append(shBody, 3, 3)
-	rnd := make([]byte, 32)
-	rand.Read(rnd)
-	shBody = append(shBody, rnd...)
-	shBody = append(shBody, byte(len(info.session)))
-	shBody = append(shBody, info.session...)
-	cs := uint16(tls13AES128)
-	for _, c := range info.ciphers {
-		if c == tls13AES256 {
-			cs = tls13AES256
-			break
-		}
-	}
-	shBody = append(shBody, byte(cs>>8), byte(cs&0xff))
-	shBody = append(shBody, 0)
-	var exts []byte
-	exts = append(exts, 0, 51, 0, 36, 0, 29, 0, 32)
-	exts = append(exts, srvPub...)
-	exts = append(exts, 0, 43, 0, 2, 3, 4)
-	shBody = append(shBody, byte(len(exts)>>8), byte(len(exts)))
-	shBody = append(shBody, exts...)
-
-	var sh []byte
-	hsHeader(tlsHsServerHello, shBody, &sh)
+	sh := buildServerHello(info.session, srvPub, info.ciphers)
 
 	t := &tls13Conn{c: c, br: bufio.NewReaderSize(c, 64*1024), alpn: alpn}
 	if err := t.writeRecord(tlsRecHandshake, sh); err != nil {
