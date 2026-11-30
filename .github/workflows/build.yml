@@ -49,16 +49,6 @@ jobs:
           GOARCH: arm64
           CGO_ENABLED: '0'
         run: |
-          go mod download gvisor.dev/gvisor || true
-          MC=$(go env GOMODCACHE)
-          SRC=$(ls -d "$MC"/gvisor.dev/gvisor@* 2>/dev/null | head -1)
-          echo "src=$SRC"
-          rm -rf /tmp/gv
-          cp -r "$SRC" /tmp/gv
-          chmod -R u+w /tmp/gv
-          rm -f /tmp/gv/pkg/tcpip/stack/bridge_test.go
-          ls /tmp/gv/pkg/tcpip/stack/ | grep -c bridge_test || echo "stray test removed"
-          go mod edit -replace gvisor.dev/gvisor=/tmp/gv
           go mod tidy
           go vet ./...
           go build -trimpath -ldflags '-s -w' -o cdt-tun ./cmd/cdt-tun

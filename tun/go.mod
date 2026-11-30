@@ -2,4 +2,4 @@ module cdtun
 
 go 1.27.4
 
-require gvisor.dev/gvisor v0.0.0-20260731225557-abb01d9b6c70
+require github.com/metacubex/gvisor v0.0.0-20260922041103-e2cbcd6e7400
