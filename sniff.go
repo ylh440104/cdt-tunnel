@@ -5,7 +5,7 @@ import (
 	"net"
 )
 
-const maxHello = 8192
+const maxHello = 4096
 
 var (
 	errNotTLS   = errors.New("cdt: not a tls handshake")
