@@ -30,9 +30,9 @@ func inbound(f *os.File, ep *channel.Endpoint, mtu int) {
 		var proto tcpip.NetworkProtocolNumber
 		switch p[0] >> 4 {
 		case 4:
-			proto = header.IPv4Protocol
+			proto = header.IPv4ProtocolNumber
 		case 6:
-			proto = header.IPv6Protocol
+			proto = header.IPv6ProtocolNumber
 		default:
 			continue
 		}
@@ -46,8 +46,8 @@ func inbound(f *os.File, ep *channel.Endpoint, mtu int) {
 
 func outbound(f *os.File, ep *channel.Endpoint) {
 	for {
-		pkt, ok := ep.Read()
-		if !ok {
+		pkt := ep.Read()
+		if pkt == nil {
 			return
 		}
 		buf := make([]byte, pkt.Size())

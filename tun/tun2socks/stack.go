@@ -1,6 +1,7 @@
 package tun2socks
 
 import (
+	"fmt"
 	"net"
 	"strconv"
 
@@ -45,17 +46,17 @@ func New(opts Options) (*Stack, error) {
 	})
 	ep := channel.New(1024, uint32(mtu), "")
 	if err := s.CreateNIC(nicID, ep); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%v", err)
 	}
 	protoAddr := tcpip.ProtocolAddress{
-		Protocol: header.IPv4Protocol,
+		Protocol: header.IPv4ProtocolNumber,
 		AddressWithPrefix: tcpip.AddressWithPrefix{
 			Address:   tcpip.AddrFrom4([4]byte{ip[0], ip[1], ip[2], ip[3]}),
 			PrefixLen: 32,
 		},
 	}
 	if err := s.AddProtocolAddress(nicID, protoAddr, stack.AddressProperties{}); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("%v", err)
 	}
 	_ = s.SetPromiscuousMode(nicID, true)
 	_ = s.SetSpoofing(nicID, true)
@@ -93,13 +94,13 @@ func (t *Stack) setupTCP(d Dialer) {
 }
 
 func (t *Stack) setupUDP(d Dialer) {
-	fwd := udp.NewForwarder(t.s, func(r *udp.ForwarderRequest) {
+	fwd := udp.NewForwarder(t.s, func(r *udp.ForwarderRequest) bool {
 		id := r.ID()
 		dst := net.JoinHostPort(id.LocalAddress.String(), strconv.Itoa(int(id.LocalPort)))
 		var wq waiter.Queue
 		ep, err := r.CreateEndpoint(&wq)
 		if err != nil {
-			return
+			return true
 		}
 		conn := gonet.NewUDPConn(&wq, ep)
 		go func() {
@@ -110,6 +111,7 @@ func (t *Stack) setupUDP(d Dialer) {
 			}
 			bridge(conn, up)
 		}()
+		return true
 	})
 	t.s.SetTransportProtocolHandler(udp.ProtocolNumber, fwd.HandlePacket)
 }
