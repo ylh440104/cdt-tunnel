@@ -26,8 +26,12 @@ func TestUDP2Throughput(t *testing.T) {
 			return
 		}
 		buf := make([]byte, 1417)
-		for i := 0; i < total/len(buf); i++ {
-			if _, err := c.Write(buf); err != nil {
+		for sent := 0; sent < total; sent += len(buf) {
+			n := total - sent
+			if n > len(buf) {
+				n = len(buf)
+			}
+			if _, err := c.Write(buf[:n]); err != nil {
 				srvErr <- err
 				return
 			}
