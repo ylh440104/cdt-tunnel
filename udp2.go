@@ -22,7 +22,7 @@ const (
 	u2HelloAck = 4
 	u2Hdr      = 21
 	u2Seg      = 1316
-	u2Win      = 512
+	u2Win      = 1024
 )
 
 type u2seg struct {
@@ -492,6 +492,30 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 	}
 	if hi > u.hiSack {
 		u.hiSack = hi
+	}
+	// sackGapRepair: resend segments the peer is missing, within one RTT
+	if ack > 0 && u.hiSack > ack {
+		budget := 8
+		segs := make([]byte, u2Seg+u2Hdr)
+		for i := uint(0); i < 64 && budget > 0; i++ {
+			if bits&(1<<i) != 0 {
+				continue
+			}
+			sq := ack + 1 + uint32(i)
+			if sq > u.hiSack {
+				break
+			}
+			sg, ok := u.waiting[sq]
+			if !ok || sg.tries > 8 {
+				continue
+			}
+			sg.tries++
+			sg.sent = time.Now()
+			u2hdr(segs, u2Data, u.id, sg.seq, u.rcvAck(), u.rcvBits(), len(sg.data))
+			copy(segs[u2Hdr:], sg.data)
+			u.send(segs[:u2Hdr+len(sg.data)])
+			budget--
+		}
 	}
 	if ack == u.lastAck && u.hiSack > ack {
 		u.dupAck++
