@@ -16,6 +16,7 @@ func main() {
 	server := flag.String("server", "", "")
 	sni := flag.String("sni", "", "")
 	sniPool := flag.String("sni-pool", "", "")
+	sniRefresh := flag.Bool("sni-refresh", false, "")
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "flv", "")
 	flvPath := flag.String("flv-path", "", "")
@@ -59,7 +60,11 @@ func main() {
 	}
 
 	secBytes := []byte(*secret)
-	if *sni == "" || *sni == "auto" || *sni == "random" {
+	if *sni == "discover" {
+		pool := cdt.DiscoveredSNI(*secret, "", *sniRefresh, true)
+		*sni = cdt.PickSNI(*secret, "", pool)
+		log.Printf("cdt: sni discovered(%d) -> %s", len(pool), *sni)
+	} else if *sni == "" || *sni == "auto" || *sni == "random" {
 		*sni = cdt.PickSNI(*secret, "", cdt.BuiltinSNI)
 		log.Printf("cdt: sni derived -> %s", *sni)
 	} else if *sni == "probe" {
