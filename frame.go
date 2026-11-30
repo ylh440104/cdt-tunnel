@@ -14,6 +14,7 @@ const (
 	tData       = 2
 	tClose      = 3
 	tWin        = 4
+	tPing       = 5
 	maxEnvelope = 4 << 20
 )
 

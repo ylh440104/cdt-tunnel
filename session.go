@@ -136,7 +136,7 @@ func (s *Session) Retired() bool {
 }
 
 func (s *Session) Ping() error {
-	return s.conn.Ping()
+	return s.send(frame{typ: tPing})
 }
 
 func (s *Session) readLoop() {
@@ -178,6 +178,8 @@ func (s *Session) readFrame() (frame, error) {
 
 func (s *Session) handle(f frame) {
 	switch f.typ {
+	case tPing:
+		return
 	case tOpen:
 		st := newStream(s, f.sid, f.pay)
 		s.mu.Lock()
