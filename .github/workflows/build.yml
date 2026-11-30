@@ -29,6 +29,20 @@ jobs:
           go build -trimpath -ldflags '-s -w' -o dist/cdt_cli ./cmd/client
           go build -trimpath -ldflags '-s -w' -o dist/cdt_redir ./cmd/redir
           ls -l dist
+      - name: build amd64
+        env:
+          GOOS: linux
+          GOARCH: amd64
+          CGO_ENABLED: '0'
+        run: |
+          mkdir -p dist64
+          go build -trimpath -ldflags '-s -w' -o dist64/cdt_srv ./cmd/server
+          go build -trimpath -ldflags '-s -w' -o dist64/cdt_cli ./cmd/client
+          ls -l dist64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cdt-core-linux-amd64
+          path: dist64/
       - uses: actions/upload-artifact@v4
         with:
           name: cdt-core-linux-arm64
