@@ -19,3 +19,5 @@ require (
 	golang.org/x/sys v0.31.0 // indirect
 	golang.org/x/tools v0.21.1-0.20240508182429-e35e4ccd0d2d // indirect
 )
+
+replace github.com/quic-go/quic-go => ./third_party/quic-go
