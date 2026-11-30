@@ -5,6 +5,7 @@ import (
 	"crypto/x509"
 	"encoding/hex"
 	"errors"
+	mrand "math/rand/v2"
 	"net"
 	"net/url"
 	"os"
@@ -19,6 +20,9 @@ import (
 
 func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	cfg := t.cfg
+	if cfg.dialJitter > 0 {
+		time.Sleep(time.Duration(mrand.IntN(cfg.dialJitter)) * time.Millisecond)
+	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
 	raw, err := d.Dial("tcp", server)
 	if err != nil {
@@ -107,6 +111,9 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	}
 	if cfg.budget > 0 {
 		sess.SetBudget(cfg.budget)
+	}
+	if cfg.maxAge > 0 {
+		sess.SetMaxAge(time.Duration(cfg.maxAge) * time.Second)
 	}
 	return sess, nil
 }

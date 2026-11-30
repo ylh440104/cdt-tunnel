@@ -23,6 +23,8 @@ type config struct {
 	profile    string
 	rate       int
 	budget     int64
+	maxAge     int
+	dialJitter int
 	probeEvery int
 	upEps      []string
 	upSniPool  []string

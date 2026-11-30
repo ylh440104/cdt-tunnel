@@ -29,6 +29,8 @@ func main() {
 	profile := flag.String("profile", "video", "")
 	rate := flag.Int("rate", 0, "")
 	budget := flag.Int("budget", 0, "")
+	maxAge := flag.Int("max-age", 0, "")
+	dialJitter := flag.Int("dial-jitter", 150, "")
 	probe := flag.Int("probe", 30, "")
 	upServer := flag.String("up-server", "", "")
 	upSniPool := flag.String("up-sni-pool", "", "")
@@ -71,6 +73,8 @@ func main() {
 		profile:    *profile,
 		rate:       *rate,
 		budget:     int64(*budget),
+		maxAge:     *maxAge,
+		dialJitter: *dialJitter,
 		probeEvery: *probe,
 		upEps:      splitList(*upServer),
 		upSniPool:  splitList(*upSniPool),

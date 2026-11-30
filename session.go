@@ -28,6 +28,8 @@ type Session struct {
 	once     sync.Once
 	dieErr   error
 	bytes    int64
+	birth    time.Time
+	maxAge   time.Duration
 	budget   int64
 	retired  bool
 }
@@ -44,6 +46,7 @@ func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error
 		return nil, err
 	}
 	s := &Session{
+		birth:    time.Now(),
 		enc:      enc,
 		conn:     c,
 		sha:      sh,
@@ -114,10 +117,22 @@ func (s *Session) SetBudget(n int64) {
 	s.mu.Unlock()
 }
 
+func (s *Session) SetMaxAge(d time.Duration) {
+	s.mu.Lock()
+	s.maxAge = d
+	s.mu.Unlock()
+}
+
 func (s *Session) Retired() bool {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.retired
+	if s.retired {
+		return true
+	}
+	if s.maxAge > 0 && time.Since(s.birth) > s.maxAge {
+		return true
+	}
+	return false
 }
 
 func (s *Session) Ping() error {
