@@ -267,6 +267,12 @@ func (u *u2conn) pump() {
 			now := time.Now()
 			u.mu.Lock()
 			rto := u.srtt + 4*u.rttvar
+			if rto > 400*time.Millisecond {
+				rto = 400 * time.Millisecond
+			}
+			if rto < 60*time.Millisecond {
+				rto = 60 * time.Millisecond
+			}
 			if rto < 30*time.Millisecond {
 				rto = 30 * time.Millisecond
 			}
