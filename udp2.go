@@ -135,6 +135,8 @@ func (l *u2Listener) loop() {
 				}
 				conns[id] = nc
 				go nc.pump()
+				go nc.watchStats()
+				go nc.watchStats()
 				select {
 				case l.ch <- nc:
 				default:
@@ -193,6 +195,29 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 
 func (u *u2conn) setup() {
 	u.maxRate = u.rate * 8
+}
+
+func (u *u2conn) watchStats() {
+	if !u2statsOn {
+		return
+	}
+	for {
+		select {
+		case <-u.closed:
+			return
+		case <-time.After(5 * time.Second):
+			u.rcvMu.Lock()
+			rn, rb := u.rcvNext, len(u.rbuf)
+			u.rcvMu.Unlock()
+			u.pendMu.Lock()
+			pn := len(u.pend)
+			u.pendMu.Unlock()
+			u.mu.Lock()
+			hi := u.hiSack
+			u.mu.Unlock()
+			log.Printf("u2cli recv=%d hi=%d rcvNext=%d rbuf=%d pend=%d", atomic.LoadInt64(&u.recvSeg), hi, rn, rb, pn)
+		}
+	}
 }
 
 func (u *u2conn) pump() {
