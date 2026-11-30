@@ -38,12 +38,26 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.transport == "h2" {
 		protos = []string{"h2", "http/1.1"}
 	}
+	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
+	if err != nil {
+		raw.Close()
+		return nil, err
+	}
+	for i := range spec.Extensions {
+		if a, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
+			a.AlpnProtocols = protos
+		}
+	}
 	uc := utls.UClient(raw, &utls.Config{
 		ServerName:            sni,
 		NextProtos:            protos,
 		InsecureSkipVerify:    true,
 		VerifyPeerCertificate: loadPin(cfg.pin, cfg.tofu).verify,
-	}, utls.HelloChrome_Auto)
+	}, utls.HelloCustom)
+	if err := uc.ApplyPreset(&spec); err != nil {
+		raw.Close()
+		return nil, err
+	}
 	if err := uc.BuildHandshakeState(); err != nil {
 		raw.Close()
 		return nil, err
