@@ -55,7 +55,7 @@ func main() {
 	allowAny := flag.Bool("allow-any-sni", false, "")
 	h2 := flag.Bool("h2", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
-	handshakeMs := flag.Int("handshake-ms", 5000, "")
+	handshakeMs := flag.Int("handshake-ms", 2500, "")
 	passMax := flag.Int64("pass-max", 1048576, "")
 	secretFile := flag.String("secret-file", "", "")
 	flag.Parse()
