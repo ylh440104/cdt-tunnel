@@ -125,6 +125,10 @@ func (l *u2Listener) loop() {
 		typ := buf[0]
 		id := binary.BigEndian.Uint32(buf[1:])
 		if typ == u2Hello {
+			if oldc, ok := conns[id]; ok {
+				oldc.once.Do(func() { close(oldc.closed) })
+				delete(conns, id)
+			}
 			if _, ok := conns[id]; !ok {
 				nc := &u2conn{
 					c: l.c, remote: addr, id: id,
@@ -135,7 +139,6 @@ func (l *u2Listener) loop() {
 				}
 				conns[id] = nc
 				go nc.pump()
-				go nc.watchStats()
 				go nc.watchStats()
 				select {
 				case l.ch <- nc:
