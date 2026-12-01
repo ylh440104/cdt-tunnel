@@ -31,6 +31,21 @@ func MakeToken(secret []byte) string {
 	return strconv.FormatInt(ts, 10) + "." + nonce + "." + sign(secret, ts, nonce)
 }
 
+// MakeTokenSet and CheckAndMarkTokenSet are the rotation-aware variants.
+func MakeTokenSet(set *SecretSet) string {
+	secret, _ := set.Current()
+	return MakeToken(secret)
+}
+
+func CheckAndMarkTokenSet(set *SecretSet, tok, ip string) bool {
+	for _, secret := range set.Keys() {
+		if CheckToken(secret, tok) {
+			return tokGuard.firstUse(tok + "|" + ip)
+		}
+	}
+	return false
+}
+
 func CheckToken(secret []byte, tok string) bool {
 	parts := strings.Split(tok, ".")
 	if len(parts) != 3 {

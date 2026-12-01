@@ -30,6 +30,8 @@ func main() {
 	sniNoOnline := flag.Bool("sni-no-online", false, "skip rank downloads and verify the seed list only")
 	sniLimit := flag.Int("sni-limit", 60, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
+	secretOldFile := flag.String("secret-old-file", "", "comma separated old secrets still accepted during rotation")
+	genSecret := flag.Bool("gen-secret", false, "print a fresh random secret and exit")
 	echConfig := flag.String("ech-config", "", "base64 ECHConfigList from the server; hides the real SNI")
 	diagMode := flag.Bool("diagnose", false, "probe local, domestic, outside and server reachability, then classify")
 	diagJSON := flag.Bool("diagnose-json", false, "print the diagnosis as JSON")
@@ -68,6 +70,15 @@ func main() {
 	noReuse := flag.Bool("no-reuse", false, "open a fresh tunnel session per proxied connection")
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
+
+	if *genSecret {
+		s, err := cdt.GenerateSecret()
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(s)
+		return
+	}
 
 	probeALPN := *sniALPN
 	if probeALPN == "auto" {
@@ -141,6 +152,24 @@ func main() {
 		return
 	}
 
+	secKeys := [][]byte{[]byte(*secret)}
+	for _, f := range strings.Split(*secretOldFile, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		b, rerr := os.ReadFile(f)
+		if rerr != nil {
+			log.Fatalf("cdt: old secret: %v", rerr)
+		}
+		if k := strings.TrimSpace(string(b)); k != "" {
+			secKeys = append(secKeys, []byte(k))
+		}
+	}
+	secSet, serr := cdt.NewSecretSet(secKeys...)
+	if serr != nil {
+		log.Fatalf("cdt: %v", serr)
+	}
 	secBytes := []byte(*secret)
 	switch *sni {
 	case "discover", "auto", "probe", "random":
@@ -202,6 +231,7 @@ func main() {
 		sniDelay:   *sniDelay,
 		family:     *family,
 		echConfig:  *echConfig,
+		secretSet:  secSet,
 		rateMod:    *rateMod,
 		upTrans:    *upTransport,
 	}

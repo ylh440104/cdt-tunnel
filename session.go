@@ -38,7 +38,17 @@ type Session struct {
 }
 
 func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error) {
-	c2s, s2c, err := exchange(c, secret, client)
+	set, err := NewSecretSet(secret)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	return NewSessionSet(c, sh, set, client)
+}
+
+// NewSessionSet is NewSession with an explicit rotation set.
+func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, error) {
+	c2s, s2c, err := exchangeSet(c, set, client)
 	if err != nil {
 		c.Close()
 		return nil, err

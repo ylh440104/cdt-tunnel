@@ -80,6 +80,7 @@ func main() {
 	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
 	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
 	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
+	secretOldFile := flag.String("secret-old-file", "", "comma separated secrets still accepted during rotation")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -125,19 +126,41 @@ func main() {
 		log.Printf("cdt: ech enabled, outer name %q", key.PublicName)
 		log.Printf("cdt: client -ech-config %s", base64.StdEncoding.EncodeToString(key.List))
 	}
-	sec := []byte(*secret)
+	secKeys := [][]byte{[]byte(*secret)}
+	for _, f := range strings.Split(*secretOldFile, ",") {
+		f = strings.TrimSpace(f)
+		if f == "" {
+			continue
+		}
+		b, rerr := os.ReadFile(f)
+		if rerr != nil {
+			log.Fatalf("cdt: old secret: %v", rerr)
+		}
+		if k := strings.TrimSpace(string(b)); k != "" {
+			secKeys = append(secKeys, []byte(k))
+		}
+	}
+	secSet, serr := cdt.NewSecretSet(secKeys...)
+	if serr != nil {
+		log.Fatalf("cdt: %v", serr)
+	}
+	if secSet.Len() > 1 {
+		log.Printf("cdt: %d secrets accepted (rotation window open)", secSet.Len())
+	}
+	sec := secSet
+	secKey, _ := secSet.Current()
 	if *flv == "" {
-		*flv = cdt.DeriveFLVPath(sec)
+		*flv = cdt.DeriveFLVPath(secKey)
 	}
 	if *mask == "" {
-		*mask = cdt.DeriveWSPath(sec)
+		*mask = cdt.DeriveWSPath(secKey)
 	}
 	allow := splitCSV(*sniAllow)
 	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate, Modulate: *rateMod}
-	page := cdt.NewCamo(*camo, sec)
+	page := cdt.NewCamo(*camo, secKey)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path == *flv && cdt.CheckAndMarkToken(sec, r.URL.Query().Get("token"), clientIP(r)) {
+		if r.URL.Path == *flv && cdt.CheckAndMarkTokenSet(sec, r.URL.Query().Get("token"), clientIP(r)) {
 			hj, ok := w.(http.Hijacker)
 			if !ok {
 				return
@@ -152,7 +175,7 @@ func main() {
 				raw.Close()
 				return
 			}
-			s, err := cdt.NewSession(conn, sh, sec, false)
+			s, err := cdt.NewSessionSet(conn, sh, sec, false)
 			if err != nil {
 				return
 			}
@@ -161,12 +184,12 @@ func main() {
 			return
 		}
 		up := strings.EqualFold(r.Header.Get("Upgrade"), "websocket")
-		if r.URL.Path == *mask && up && cdt.CheckAndMarkToken(sec, r.Header.Get("Sec-WebSocket-Protocol"), clientIP(r)) {
+		if r.URL.Path == *mask && up && cdt.CheckAndMarkTokenSet(sec, r.Header.Get("Sec-WebSocket-Protocol"), clientIP(r)) {
 			ws, err := cdt.AcceptWS(w, r)
 			if err != nil {
 				return
 			}
-			s, err := cdt.NewSession(cdt.NewWSStream(ws), sh, sec, false)
+			s, err := cdt.NewSessionSet(cdt.NewWSStream(ws), sh, sec, false)
 			if err != nil {
 				return
 			}
@@ -195,7 +218,7 @@ func main() {
 	}
 
 	if *quicAddr != "" {
-		qalpn := cdt.DeriveALPN(sec)
+		qalpn := cdt.DeriveALPN(secKey)
 		lq, err := cdt.ListenQUIC(*quicAddr, crt, qalpn)
 		if err != nil {
 			log.Fatal(err)
@@ -207,7 +230,7 @@ func main() {
 				if err != nil {
 					continue
 				}
-				s, err := cdt.NewSession(conn, sh, sec, false)
+				s, err := cdt.NewSessionSet(conn, sh, sec, false)
 				if err != nil {
 					continue
 				}
@@ -228,7 +251,7 @@ func main() {
 				if err != nil {
 					return
 				}
-				s, err := cdt.NewSession(conn, sh, sec, false)
+				s, err := cdt.NewSessionSet(conn, sh, sec, false)
 				if err != nil {
 					continue
 				}
@@ -281,7 +304,7 @@ func main() {
 	serve(ln)
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -292,7 +315,7 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 	if os.Getenv("CDT_DEBUG_SNI") != "" {
 		log.Printf("cdt: debug hello sni=%q", sni)
 	}
-	authed := perr == nil && cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c))
+	authed := perr == nil && cdt.CheckAndMarkSIDSet(sec, sni, sid, remoteIP(c))
 	if frontedMode {
 		authed = true
 	}
@@ -336,13 +359,13 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		tc.SetReadDeadline(time.Time{})
 		if string(p) == h2Preface {
 			conn, err := cdt.AcceptH2(tc, br, flvPath, func(tok string) bool {
-				return cdt.CheckAndMarkToken(sec, tok, remoteIP(c))
+				return cdt.CheckAndMarkTokenSet(sec, tok, remoteIP(c))
 			})
 			if err != nil {
 				tc.Close()
 				return
 			}
-			s, err := cdt.NewSession(conn, sh, sec, false)
+			s, err := cdt.NewSessionSet(conn, sh, sec, false)
 			if err != nil {
 				return
 			}

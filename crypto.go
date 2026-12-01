@@ -61,14 +61,24 @@ func readRaw(c Conn, n int) ([]byte, error) {
 	return b, nil
 }
 
-func exchangeClient(c Conn, secret []byte) (c2s, s2c []byte, err error) {
+// exchangeClient performs the keyed session handshake. The first flight is
+// SecretID||ephemeral pubkey so the server can select the right secret in one
+// shot, which is what makes zero-downtime rotation possible.
+func exchangeClient(c Conn, set *SecretSet) (c2s, s2c []byte, err error) {
+	secret, id := set.Current()
+	if len(secret) == 0 {
+		return nil, nil, errSecretEmpty
+	}
 	curve := ecdh.X25519()
 	priv, err := curve.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, err
 	}
 	pub := priv.PublicKey().Bytes()
-	if err := writeRaw(c, pub); err != nil {
+	flight := make([]byte, 0, SecretIDLen+len(pub))
+	flight = append(flight, id[:]...)
+	flight = append(flight, pub...)
+	if err := writeRaw(c, flight); err != nil {
 		return nil, nil, err
 	}
 	resp, err := readRaw(c, 32+32)
@@ -93,11 +103,23 @@ func exchangeClient(c Conn, secret []byte) (c2s, s2c []byte, err error) {
 	return okm[:32], okm[32:], nil
 }
 
-func exchangeServer(c Conn, secret []byte) (c2s, s2c []byte, err error) {
+func exchangeServer(c Conn, set *SecretSet) (c2s, s2c []byte, err error) {
 	curve := ecdh.X25519()
 	priv, err := curve.GenerateKey(rand.Reader)
 	if err != nil {
 		return nil, nil, err
+	}
+	head, err := readRaw(c, SecretIDLen)
+	if err != nil {
+		return nil, nil, err
+	}
+	var id [SecretIDLen]byte
+	copy(id[:], head)
+	secret, ok := set.Lookup(id)
+	if !ok {
+		// Unknown key id: refuse instead of guessing, so a stale client fails
+		// fast and the byte stream stays in sync.
+		return nil, nil, errAuthTag
 	}
 	clientPub, err := readRaw(c, 32)
 	if err != nil {

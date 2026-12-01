@@ -31,6 +31,15 @@ func MakeSID(secret []byte, sni string) []byte {
 	return sid
 }
 
+// MakeSIDSet signs a session id with the newest secret in the set.
+func MakeSIDSet(set *SecretSet, sni string) []byte {
+	secret, _ := set.Current()
+	if len(secret) == 0 {
+		return make([]byte, sidLen)
+	}
+	return MakeSID(secret, sni)
+}
+
 func CheckSID(secret []byte, sni string, sid []byte) bool {
 	if len(sid) != sidLen {
 		return false

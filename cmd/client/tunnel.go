@@ -145,7 +145,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 			}
 		}
 	}
-	uc.HandshakeState.Hello.SessionId = cdt.MakeSID([]byte(cfg.secret), sidName)
+	uc.HandshakeState.Hello.SessionId = cdt.MakeSIDSet(cfg.secretSet, sidName)
 	if err := uc.MarshalClientHello(); err != nil {
 		raw.Close()
 		return nil, err
@@ -158,7 +158,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	raw.SetDeadline(time.Time{})
 	var tr cdt.Conn
 	if cfg.transport == "flv" || cfg.transport == "h2" {
-		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeToken([]byte(cfg.secret)))
+		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeTokenSet(cfg.secretSet))
 		var c cdt.Conn
 		if cfg.transport == "h2" {
 			c, err = cdt.DialH2(uc, sni, target)
@@ -171,21 +171,21 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		}
 		tr = c
 	} else {
-		ws, err := cdt.DialWS(uc, sni, cfg.path, cdt.MakeToken([]byte(cfg.secret)))
+		ws, err := cdt.DialWS(uc, sni, cfg.path, cdt.MakeTokenSet(cfg.secretSet))
 		if err != nil {
 			uc.Close()
 			return nil, err
 		}
 		tr = cdt.NewWSStream(ws)
 	}
-	sess, err := cdt.NewSession(tr, &cdt.Shaper{
+	sess, err := cdt.NewSessionSet(tr, &cdt.Shaper{
 		PadMin:   cfg.padMin,
 		PadMax:   cfg.padMax,
 		JitterMs: cfg.jitter,
 		Profile:  cfg.profile,
 		Rate:     cfg.rate,
 		Modulate: cfg.rateMod,
-	}, []byte(cfg.secret), true)
+	}, cfg.secretSet, true)
 	if err != nil {
 		return nil, err
 	}

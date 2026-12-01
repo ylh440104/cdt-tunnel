@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"time"
+
+	"cdt"
 )
 
 type config struct {
@@ -42,6 +44,7 @@ type config struct {
 	hopTo      int
 	family     string
 	echConfig  string
+	secretSet  *cdt.SecretSet
 }
 
 func splitList(raw string) []string {
