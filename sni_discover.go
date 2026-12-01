@@ -40,6 +40,8 @@ type SNIDiscoveryOptions struct {
 	ProbeBudget time.Duration
 	CacheDir    string
 	Refresh     bool
+	Seed        []string
+	SkipOnline  bool
 }
 
 type SNIDiscoveryResult struct {
@@ -51,6 +53,8 @@ type SNIDiscoveryResult struct {
 	Domains    []string  `json:"domains"`
 	FetchedAt  time.Time `json:"fetched_at"`
 	FromCache  bool      `json:"from_cache"`
+	SeedUsed   int       `json:"seed_used"`
+	OnlineUsed bool      `json:"online_used"`
 }
 
 func normalizeDiscoveryOptions(opts SNIDiscoveryOptions) (SNIDiscoveryOptions, error) {
@@ -84,6 +88,7 @@ func normalizeDiscoveryOptions(opts SNIDiscoveryOptions) (SNIDiscoveryOptions, e
 	if opts.ProbeBudget <= 0 {
 		opts.ProbeBudget = 20 * time.Second
 	}
+	opts.Seed = MergeSNI(opts.Seed)
 	if opts.CacheDir == "" {
 		dir, err := os.UserCacheDir()
 		if err != nil {
@@ -184,6 +189,24 @@ func fetchSNIRanks(ctx context.Context, source string) (map[string]int, error) {
 	return nil, errors.New("rank archive contains no CSV")
 }
 
+// interleaveSNI alternates two candidate lists so neither source can starve
+// the other when the overall limit is smaller than both lists combined.
+func interleaveSNI(a, b []string) []string {
+	seen := make(map[string]bool, len(a)+len(b))
+	out := make([]string, 0, len(a)+len(b))
+	for i := 0; i < len(a) || i < len(b); i++ {
+		if i < len(a) && !seen[a[i]] {
+			seen[a[i]] = true
+			out = append(out, a[i])
+		}
+		if i < len(b) && !seen[b[i]] {
+			seen[b[i]] = true
+			out = append(out, b[i])
+		}
+	}
+	return out
+}
+
 func intersectSNIRanks(primary, secondary map[string]int, limit int) []string {
 	var hosts []string
 	for host := range primary {
@@ -214,7 +237,7 @@ func intersectSNIRanks(primary, secondary map[string]int, limit int) []string {
 }
 
 func discoveryCachePath(opts SNIDiscoveryOptions) string {
-	key := fmt.Sprintf("v2\n%s\n%s\n%s\n%d", opts.Source, opts.CheckSource, opts.ALPN, opts.Limit)
+	key := fmt.Sprintf("v3\n%s\n%s\n%s\n%d\n%s", opts.Source, opts.CheckSource, opts.ALPN, opts.Limit, strings.Join(opts.Seed, ","))
 	sum := sha256.Sum256([]byte(key))
 	return filepath.Join(opts.CacheDir, "sni-v2-"+hex.EncodeToString(sum[:12])+".json")
 }
@@ -225,7 +248,7 @@ func loadDiscoveryCache(opts SNIDiscoveryOptions) (*SNIDiscoveryResult, bool) {
 		return nil, false
 	}
 	var result SNIDiscoveryResult
-	if json.Unmarshal(b, &result) != nil || result.Version != 2 || !result.Verified || result.ALPN != opts.ALPN {
+	if json.Unmarshal(b, &result) != nil || result.Version != 3 || !result.Verified || result.ALPN != opts.ALPN {
 		return nil, false
 	}
 	if len(result.Sources) != 2 || result.Sources[0] != opts.Source || result.Sources[1] != opts.CheckSource {
@@ -288,36 +311,62 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 	}
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
-	type ranksResult struct {
-		index int
-		ranks map[string]int
-		err   error
-	}
-	results := make(chan ranksResult, 2)
 	sources := []string{opts.Source, opts.CheckSource}
-	for index, source := range sources {
-		go func(index int, source string) {
-			ranks, err := fetch(ctx, source)
-			results <- ranksResult{index: index, ranks: ranks, err: err}
-		}(index, source)
-	}
-	var ranks [2]map[string]int
-	for i := 0; i < 2; i++ {
-		select {
-		case <-ctx.Done():
-			return nil, ctx.Err()
-		case result := <-results:
-			if result.err != nil {
-				return nil, fmt.Errorf("SNI source %d: %w", result.index+1, result.err)
+	var online []string
+	if !opts.SkipOnline {
+		type ranksResult struct {
+			index int
+			ranks map[string]int
+			err   error
+		}
+		results := make(chan ranksResult, 2)
+		for index, source := range sources {
+			go func(index int, source string) {
+				ranks, err := fetch(ctx, source)
+				results <- ranksResult{index: index, ranks: ranks, err: err}
+			}(index, source)
+		}
+		var ranks [2]map[string]int
+		var onlineErr error
+		for i := 0; i < 2; i++ {
+			select {
+			case <-ctx.Done():
+				return nil, ctx.Err()
+			case result := <-results:
+				if result.err != nil {
+					if onlineErr == nil {
+						onlineErr = fmt.Errorf("SNI source %d: %w", result.index+1, result.err)
+					}
+					continue
+				}
+				ranks[result.index] = result.ranks
 			}
-			ranks[result.index] = result.ranks
+		}
+		if onlineErr != nil && len(opts.Seed) == 0 {
+			return nil, onlineErr
+		}
+		if ranks[0] != nil && ranks[1] != nil {
+			online = intersectSNIRanks(ranks[0], ranks[1], opts.Limit)
 		}
 	}
-	candidates := intersectSNIRanks(ranks[0], ranks[1], opts.Limit)
+	candidates := interleaveSNI(online, MergeSNI(opts.Seed))
 	if len(candidates) == 0 {
-		return nil, errors.New("no exact hostname intersection between SNI sources")
+		return nil, errors.New("no SNI candidates from seed or online sources")
 	}
-	probeCtx, probeCancel := context.WithTimeout(ctx, opts.ProbeBudget)
+	if opts.Limit > 0 && len(candidates) > opts.Limit {
+		candidates = candidates[:opts.Limit]
+	}
+	budget := opts.ProbeBudget
+	if budget <= 0 {
+		budget = time.Duration(len(candidates)) * 800 * time.Millisecond
+		if budget < 20*time.Second {
+			budget = 20 * time.Second
+		}
+		if budget > 120*time.Second {
+			budget = 120 * time.Second
+		}
+	}
+	probeCtx, probeCancel := context.WithTimeout(ctx, budget)
 	domains := probe(probeCtx, candidates, opts.ALPN, opts.Concurrency)
 	probeCancel()
 	if ctx.Err() != nil {
@@ -327,13 +376,15 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 		return nil, errors.New("no SNI candidates passed certificate and protocol validation")
 	}
 	result := &SNIDiscoveryResult{
-		Version:    2,
+		Version:    3,
 		Sources:    sources,
 		ALPN:       opts.ALPN,
 		Verified:   true,
 		Candidates: len(candidates),
 		Domains:    domains,
 		FetchedAt:  time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)),
+		SeedUsed:   len(opts.Seed),
+		OnlineUsed: len(online) > 0,
 	}
 	if err := saveDiscoveryCache(opts, result); err != nil {
 		return nil, fmt.Errorf("save SNI cache: %w", err)

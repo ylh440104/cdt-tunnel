@@ -23,6 +23,9 @@ func main() {
 	sniCheckSource := flag.String("sni-check-source", cdt.DefaultSNICheckSource, "secondary HTTPS rank archive")
 	sniALPN := flag.String("sni-probe-alpn", "auto", "auto, h2, h3, http/1.1 or tls")
 	sniCache := flag.String("sni-cache-dir", "", "validated candidate cache directory")
+	sniSeed := flag.String("sni-seed", "", "extra fixed candidate domains, comma separated")
+	sniSeedOff := flag.Bool("sni-seed-off", false, "do not use the built-in big-site seed list")
+	sniNoOnline := flag.Bool("sni-no-online", false, "skip rank downloads and verify the seed list only")
 	sniLimit := flag.Int("sni-limit", 120, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
@@ -70,9 +73,15 @@ func main() {
 	discover := func() (*cdt.SNIDiscoveryResult, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), *sniTimeout)
 		defer cancel()
+		seed := cdt.BuiltinSNISeed
+		if *sniSeedOff {
+			seed = nil
+		}
+		seed = cdt.MergeSNI(seed, splitList(*sniSeed))
 		return cdt.DiscoverSNIPool(ctx, cdt.SNIDiscoveryOptions{
 			Source: *sniSource, CheckSource: *sniCheckSource, ALPN: probeALPN,
 			Limit: *sniLimit, CacheDir: *sniCache, Refresh: *sniRefresh,
+			Seed: seed, SkipOnline: *sniNoOnline,
 		})
 	}
 	if *sniList {
@@ -117,7 +126,7 @@ func main() {
 		} else {
 			*sni = cdt.PickSNI(*secret, probeALPN, result.Domains)
 		}
-		log.Printf("cdt: SNI candidates=%d verified=%d cached=%t selected=%s", result.Candidates, len(result.Domains), result.FromCache, *sni)
+		log.Printf("cdt: SNI candidates=%d seed=%d online=%t verified=%d cached=%t selected=%s", result.Candidates, result.SeedUsed, result.OnlineUsed, len(result.Domains), result.FromCache, *sni)
 		log.Println("cdt: candidate validation does not verify this server's certificate or SNI allowlist")
 	}
 	if *path == "" {

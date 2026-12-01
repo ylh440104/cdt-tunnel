@@ -44,7 +44,7 @@ func TestSNICacheIsolation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	result := &SNIDiscoveryResult{Version: 2, Sources: []string{opts.Source, opts.CheckSource}, ALPN: "h2", Verified: true, Candidates: 1, Domains: []string{"example.com"}, FetchedAt: time.Now()}
+	result := &SNIDiscoveryResult{Version: 3, Sources: []string{opts.Source, opts.CheckSource}, ALPN: "h2", Verified: true, Candidates: 1, Domains: []string{"example.com"}, FetchedAt: time.Now()}
 	if err := saveDiscoveryCache(opts, result); err != nil {
 		t.Fatal(err)
 	}
@@ -115,5 +115,57 @@ func TestSNIDiscoveryOptions(t *testing.T) {
 		if _, err := normalizeDiscoveryOptions(opts); err == nil {
 			t.Errorf("accepted invalid options %+v", opts)
 		}
+	}
+}
+
+func TestSNIDiscoverySeedFallback(t *testing.T) {
+	opts := SNIDiscoveryOptions{CacheDir: t.TempDir(), Refresh: true, Seed: []string{"seed.example.com"}}
+	offline := func(context.Context, string) (map[string]int, error) { return nil, errors.New("offline") }
+	var probed []string
+	probe := func(_ context.Context, domains []string, _ string, _ int) []string {
+		probed = domains
+		return domains
+	}
+	result, err := discoverSNIPoolWith(context.Background(), opts, offline, probe)
+	if err != nil {
+		t.Fatalf("seed fallback failed: %v", err)
+	}
+	if len(result.Domains) != 1 || result.Domains[0] != "seed.example.com" {
+		t.Fatalf("seed not used: %v", result.Domains)
+	}
+	if result.OnlineUsed || result.SeedUsed != 1 {
+		t.Fatalf("source flags wrong: online=%v seed=%d", result.OnlineUsed, result.SeedUsed)
+	}
+	if len(probed) != 1 {
+		t.Fatalf("seed was not validated: %v", probed)
+	}
+}
+
+func TestSNIDiscoverySeedMergedWithOnline(t *testing.T) {
+	opts := SNIDiscoveryOptions{CacheDir: t.TempDir(), Refresh: true, Seed: []string{"seed.example.com"}}
+	online := func(context.Context, string) (map[string]int, error) {
+		return map[string]int{"online.example.com": 1, "seed.example.com": 2}, nil
+	}
+	probe := func(_ context.Context, domains []string, _ string, _ int) []string { return domains }
+	result, err := discoverSNIPoolWith(context.Background(), opts, online, probe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Domains) != 2 || !result.OnlineUsed {
+		t.Fatalf("merge failed: %v online=%v", result.Domains, result.OnlineUsed)
+	}
+}
+
+func TestSNIDiscoverySkipOnline(t *testing.T) {
+	opts := SNIDiscoveryOptions{CacheDir: t.TempDir(), Refresh: true, Seed: []string{"seed.example.com"}, SkipOnline: true}
+	called := false
+	fetch := func(context.Context, string) (map[string]int, error) {
+		called = true
+		return nil, errors.New("should not be called")
+	}
+	probe := func(_ context.Context, domains []string, _ string, _ int) []string { return domains }
+	result, err := discoverSNIPoolWith(context.Background(), opts, fetch, probe)
+	if err != nil || called || result.OnlineUsed {
+		t.Fatalf("skip-online violated: err=%v called=%v online=%v", err, called, result.OnlineUsed)
 	}
 }
