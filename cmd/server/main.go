@@ -80,6 +80,7 @@ func main() {
 	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
 	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
 	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
+	serveCamo := flag.Bool("serve-camo", false, "answer unauthenticated TLS with the local page instead of relaying")
 	secretOldFile := flag.String("secret-old-file", "", "comma separated secrets still accepted during rotation")
 	rotatePeriod := flag.Duration("rotate-period", 0, "derive a new key every period from the master secret (0 disables)")
 	rotateWindow := flag.Int("rotate-window", 1, "neighbouring rotation rounds also accepted, to absorb clock skew")
@@ -308,7 +309,7 @@ func main() {
 			}
 			go func(c net.Conn, ip string) {
 				defer lim.release(ip)
-				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos)
+				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos, *serveCamo)
 			}(c, ip)
 		}
 	}
@@ -320,7 +321,7 @@ func main() {
 	serve(ln)
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string, serveCamo bool) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -336,6 +337,21 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet,
 		authed = true
 	}
 	if !authed {
+		if serveCamo {
+			// Terminate TLS with this host's own certificate and hand the
+			// decrypted stream to the local HTTP handler, which serves the
+			// camouflage page. Relaying would loop, because the name points here.
+			tc, ok := serveCamoTLS(c, head, tcfg, crt, ownTLS, nextProtos)
+			if !ok {
+				return
+			}
+			select {
+			case ch <- tc:
+			default:
+				tc.Close()
+			}
+			return
+		}
 		passthrough(c, head, sni, fb, allow, passMax, anySNI)
 		return
 	}
@@ -534,4 +550,33 @@ func parseHopRange(spec string) (int, int, bool) {
 		return 0, 0, false
 	}
 	return lo, hi, true
+}
+
+// serveCamoTLS completes the TLS handshake for an unauthenticated visitor so the
+// local HTTP handler can answer with the decoy page.
+func serveCamoTLS(c net.Conn, head []byte, tcfg *tls.Config, crt tls.Certificate, ownTLS bool, nextProtos []string) (net.Conn, bool) {
+	c.SetDeadline(time.Now().Add(15 * time.Second))
+	if ownTLS {
+		rest := c
+		if len(head) >= 5 {
+			rl := int(head[3])<<8 | int(head[4])
+			if 5+rl < len(head) {
+				rest = &cdt.PrefixConn{Conn: c, Pre: head[5+rl:]}
+			}
+		}
+		t13, err := cdt.HandshakeTLS13(rest, head, crt, nextProtos)
+		if err != nil {
+			c.Close()
+			return nil, false
+		}
+		c.SetDeadline(time.Time{})
+		return t13, true
+	}
+	ts := tls.Server(&cdt.PrefixConn{Conn: c, Pre: head}, tcfg)
+	if err := ts.Handshake(); err != nil {
+		c.Close()
+		return nil, false
+	}
+	c.SetDeadline(time.Time{})
+	return ts, true
 }
