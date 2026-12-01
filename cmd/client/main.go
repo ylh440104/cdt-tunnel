@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"flag"
+	"fmt"
 	"log"
 	"net"
 	"os"
@@ -29,6 +30,8 @@ func main() {
 	sniNoOnline := flag.Bool("sni-no-online", false, "skip rank downloads and verify the seed list only")
 	sniLimit := flag.Int("sni-limit", 60, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
+	diagMode := flag.Bool("diagnose", false, "probe local, domestic, outside and server reachability, then classify")
+	diagJSON := flag.Bool("diagnose-json", false, "print the diagnosis as JSON")
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "flv", "")
@@ -105,6 +108,10 @@ func main() {
 			Limit: *sniLimit, CacheDir: *sniCache, Refresh: *sniRefresh,
 			Seed: seed, SkipOnline: *sniNoOnline, HostIP: hostIP,
 		})
+	}
+	if *diagMode {
+		runDiagnose(*server, *sni, *diagJSON)
+		return
 	}
 	if *sniList {
 		result, err := discover()
@@ -244,5 +251,34 @@ func main() {
 			defer c.Close()
 			handleSocks(c, t)
 		}(c)
+	}
+}
+
+func runDiagnose(server, sni string, asJSON bool) {
+	ctx, cancel := context.WithTimeout(context.Background(), 40*time.Second)
+	defer cancel()
+	report := cdt.Diagnose(ctx, server, sni)
+	if asJSON {
+		out, err := json.MarshalIndent(report, "", "  ")
+		if err != nil {
+			log.Fatal(err)
+		}
+		fmt.Println(string(out))
+		return
+	}
+	for _, p := range report.Probes {
+		status := "ok"
+		if !p.OK() {
+			status = string(p.Kind)
+		}
+		fmt.Printf("%-12s %-28s %-9s %6.0fms", p.Name, p.Target, status, float64(p.Latency.Microseconds())/1000)
+		if p.Detail != "" {
+			fmt.Printf("  %s", p.Detail)
+		}
+		fmt.Println()
+	}
+	fmt.Printf("\nverdict: %s\n", report.Verdict)
+	for _, a := range report.Advice {
+		fmt.Printf("  - %s\n", a)
 	}
 }
