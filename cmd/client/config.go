@@ -29,6 +29,7 @@ type config struct {
 	budget     int64
 	maxAge     int
 	dialJitter int
+	dialTO     time.Duration
 	probeEvery int
 	upEps      []string
 	upSniPool  []string

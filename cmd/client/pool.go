@@ -100,6 +100,44 @@ func (t *tunnel) pickEndpoint() string {
 	return pickEndpoint(t.cfg.eps, t.hp, time.Now())
 }
 
+// pickEndpointExcluding prefers healthy endpoints that have not been tried in
+// this attempt, so one dead address cannot be selected repeatedly.
+func (t *tunnel) pickEndpointExcluding(tried map[string]bool) string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	best := ""
+	var bestLat time.Duration
+	now := time.Now()
+	for _, ep := range t.cfg.eps {
+		if tried[ep] {
+			continue
+		}
+		h := t.hp[ep]
+		if h != nil && h.dead.After(now) {
+			continue
+		}
+		if best == "" {
+			best = ep
+			if h != nil {
+				bestLat = h.lat
+			}
+			continue
+		}
+		if h != nil && h.lat > 0 && (bestLat == 0 || h.lat < bestLat) {
+			best, bestLat = ep, h.lat
+		}
+	}
+	if best != "" {
+		return best
+	}
+	for _, ep := range t.cfg.eps {
+		if !tried[ep] {
+			return ep
+		}
+	}
+	return ""
+}
+
 func (t *tunnel) markFail(ep string) {
 	t.mu.Lock()
 	defer t.mu.Unlock()
@@ -160,11 +198,16 @@ func (t *tunnel) get() (*cdt.Session, error) {
 		}
 	}
 	var lastErr error
+	tried := make(map[string]bool, len(t.cfg.eps))
 	for i := 0; i < 3; i++ {
-		ep := t.pickEndpoint()
+		ep := t.pickEndpointExcluding(tried)
 		if ep == "" {
+			if lastErr != nil {
+				break
+			}
 			return nil, errors.New("cdt: no endpoint")
 		}
+		tried[ep] = true
 		s, err := t.dial(ep)
 		if err != nil {
 			t.markFail(ep)

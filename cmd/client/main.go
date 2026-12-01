@@ -57,6 +57,7 @@ func main() {
 	budget := flag.Int("budget", 0, "")
 	maxAge := flag.Int("max-age", 0, "")
 	dialJitter := flag.Int("dial-jitter", 150, "")
+	dialTO := flag.Duration("dial-timeout", 5*time.Second, "per-endpoint connect timeout")
 	probe := flag.Int("probe", 30, "")
 	upServer := flag.String("up-server", "", "")
 	upSniPool := flag.String("up-sni-pool", "", "")
@@ -231,6 +232,7 @@ func main() {
 		budget:     int64(*budget),
 		maxAge:     *maxAge,
 		dialJitter: *dialJitter,
+		dialTO:     *dialTO,
 		probeEvery: *probe,
 		upEps:      splitList(*upServer),
 		upSniPool:  splitList(*upSniPool),

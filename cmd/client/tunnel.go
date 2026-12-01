@@ -84,7 +84,11 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	} else if cfg.family == "6" {
 		network = "tcp6"
 	}
-	d := &net.Dialer{Timeout: 10 * time.Second}
+	to := cfg.dialTO
+	if to <= 0 {
+		to = 5 * time.Second
+	}
+	d := &net.Dialer{Timeout: to}
 	raw, err := d.Dial(network, server)
 	if err != nil {
 		return nil, err
