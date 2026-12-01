@@ -32,6 +32,7 @@ type config struct {
 	upProfile  string
 	upTrans    string
 	upRate     int
+	noReuse    bool
 }
 
 func splitList(raw string) []string {

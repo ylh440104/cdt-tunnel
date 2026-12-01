@@ -51,6 +51,7 @@ func main() {
 	upProfile := flag.String("up-profile", "chat", "")
 	upRate := flag.Int("up-rate", 500000, "")
 	upTransport := flag.String("up-transport", "ws", "")
+	noReuse := flag.Bool("no-reuse", false, "open a fresh tunnel session per proxied connection")
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
 
@@ -151,6 +152,7 @@ func main() {
 		upSniPool:  splitList(*upSniPool),
 		upProfile:  *upProfile,
 		upRate:     *upRate,
+		noReuse:    *noReuse,
 		upTrans:    *upTransport,
 	}
 
@@ -177,7 +179,9 @@ func main() {
 		log.Fatal(err)
 	}
 	log.Printf("cdt: socks5 on %s -> %d endpoint(s)", *listen, len(cfg.eps))
-	go t.probeLoop()
+	if !cfg.noReuse {
+		go t.probeLoop()
+	}
 	for {
 		c, err := l.Accept()
 		if err != nil {

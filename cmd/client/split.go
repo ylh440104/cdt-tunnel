@@ -3,6 +3,7 @@ package main
 import (
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"io"
 	"net"
 	"sync"
@@ -59,6 +60,9 @@ func (t *tunnel) openStream(payload string) (*cdt.Stream, error) {
 }
 
 func (t *tunnel) openConn(addr string) (io.ReadWriteCloser, error) {
+	if t.cfg.noReuse {
+		return t.openFresh(addr)
+	}
 	if t.up == nil {
 		return t.openStream(addr)
 	}
@@ -80,4 +84,91 @@ func (t *tunnel) upstreamOf() *tunnel {
 		return nil
 	}
 	return t.up
+}
+
+type freshConn struct {
+	st *cdt.Stream
+	s  *cdt.Session
+}
+
+func (f *freshConn) Read(p []byte) (int, error)  { return f.st.Read(p) }
+func (f *freshConn) Write(p []byte) (int, error) { return f.st.Write(p) }
+
+func (f *freshConn) Close() error {
+	err := f.st.Close()
+	f.s.Close()
+	return err
+}
+
+type freshSplit struct {
+	down *cdt.Stream
+	up   *cdt.Stream
+	a    *cdt.Session
+	b    *cdt.Session
+}
+
+func (f *freshSplit) Read(p []byte) (int, error)  { return f.down.Read(p) }
+func (f *freshSplit) Write(p []byte) (int, error) { return f.up.Write(p) }
+
+func (f *freshSplit) Close() error {
+	err := f.down.Close()
+	f.up.Close()
+	f.a.Close()
+	f.b.Close()
+	return err
+}
+
+func (t *tunnel) dialFresh(server string) (*cdt.Session, error) {
+	s, err := t.dial(server)
+	if err != nil {
+		t.markFail(server)
+		return nil, err
+	}
+	t.markOK(server, 0)
+	return s, nil
+}
+
+func (t *tunnel) openFresh(addr string) (io.ReadWriteCloser, error) {
+	ep := t.pickEndpoint()
+	if ep == "" {
+		return nil, errors.New("cdt: no endpoint")
+	}
+	s, err := t.dialFresh(ep)
+	if err != nil {
+		return nil, err
+	}
+	if t.up == nil {
+		st, serr := s.OpenStream([]byte(addr))
+		if serr != nil {
+			s.Close()
+			return nil, serr
+		}
+		return &freshConn{st: st, s: s}, nil
+	}
+	key := newPairKey()
+	down, derr := s.OpenStream([]byte("d|" + key + "|" + addr))
+	if derr != nil {
+		s.Close()
+		return nil, derr
+	}
+	uep := t.up.pickEndpoint()
+	if uep == "" {
+		down.Close()
+		s.Close()
+		return nil, errors.New("cdt: no upstream endpoint")
+	}
+	us, uerr := t.up.dialFresh(uep)
+	if uerr != nil {
+		down.Close()
+		s.Close()
+		return nil, uerr
+	}
+	up, serr := us.OpenStream([]byte("u|" + key))
+	if serr != nil {
+		down.Close()
+		us.Close()
+		s.Close()
+		return nil, serr
+	}
+	return &freshSplit{down: down, up: up, a: s, b: us}, nil
 }
