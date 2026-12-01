@@ -3,7 +3,6 @@ package ackhandler
 import (
 	"errors"
 	"fmt"
-	"os"
 	"time"
 
 	"github.com/quic-go/quic-go/internal/congestion"
@@ -119,19 +118,13 @@ func newSentPacketHandler(
 	tracer *logging.ConnectionTracer,
 	logger utils.Logger,
 ) *sentPacketHandler {
-	var cc congestion.SendAlgorithmWithDebugInfos
-	if os.Getenv("CDT_BRUTAL") != "" {
-		cc = congestion.NewBrutalSender(rttStats, initialMaxDatagramSize)
-	} else {
-		cc = congestion.NewCubicSender(
-			congestion.DefaultClock{},
-			rttStats,
-			initialMaxDatagramSize,
-			true, // use Reno
-			tracer,
-		)
-	}
-	congestion := cc
+	congestion := congestion.NewCubicSender(
+		congestion.DefaultClock{},
+		rttStats,
+		initialMaxDatagramSize,
+		true, // use Reno
+		tracer,
+	)
 
 	h := &sentPacketHandler{
 		peerCompletedAddressValidation: pers == protocol.PerspectiveServer,

@@ -2,10 +2,12 @@ package main
 
 import (
 	"bufio"
+
 	"crypto/tls"
 	"encoding/base64"
 	"flag"
 	"fmt"
+	"golang.org/x/net/http2"
 	"io"
 	"log"
 	"net"
@@ -232,6 +234,17 @@ func main() {
 	srv := &http.Server{
 		Handler:           handler,
 		ReadHeaderTimeout: 10 * time.Second,
+	}
+	// Use the same HTTP/2 settings a stock nginx advertises. The standard
+	// library's defaults (250 streams, 1 MiB frames/windows, 5 SETTINGS entries)
+	// are a readable fingerprint of a Go server.
+	if herr := http2.ConfigureServer(srv, &http2.Server{
+		MaxConcurrentStreams:         128,
+		MaxReadFrameSize:             16777215,
+		MaxUploadBufferPerStream:     65536,
+		MaxUploadBufferPerConnection: 1 << 20,
+	}); herr != nil {
+		log.Printf("cdt: http2 config: %v", herr)
 	}
 
 	if *quicAddr != "" {
