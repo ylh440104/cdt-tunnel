@@ -5,11 +5,15 @@ import (
 	"log"
 	"net"
 	"sync"
+	"time"
+
+	"cdt/route"
 )
 
 type Server struct {
 	Listen string
 	Socks  *Socks
+	Rules  *route.Rules
 	Log    *log.Logger
 }
 
@@ -40,7 +44,12 @@ func (s *Server) handle(c net.Conn) {
 		}
 		return
 	}
-	up, err := s.Socks.Dial(dst)
+	var up net.Conn
+	if s.Rules != nil && s.Rules.DecideHost(dst) == route.Direct {
+		up, err = net.DialTimeout("tcp", dst, 10*time.Second)
+	} else {
+		up, err = s.Socks.Dial(dst)
+	}
 	if err != nil {
 		if s.Log != nil {
 			s.Log.Printf("redir: %s: %v", dst, err)
