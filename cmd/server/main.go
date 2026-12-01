@@ -4,12 +4,14 @@ import (
 	"bufio"
 	"crypto/tls"
 	"flag"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -74,6 +76,7 @@ func main() {
 	ownTLS := flag.Bool("owntls", false, "")
 	quicAddr := flag.String("quic", "", "")
 	udp2Addr := flag.String("udp2", "", "")
+	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -232,23 +235,36 @@ func main() {
 	log.Printf("cdt: dual-face listening on %s mask=%s fallback=%s", *listen, *mask, *fallback)
 	if *plain {
 		log.Printf("cdt: plain mode, terminate TLS at the front proxy")
+		if *hopRange != "" {
+			for _, hp := range hopListeners(*hopRange) {
+				go srv.Serve(hp)
+			}
+		}
 		log.Fatal(srv.Serve(ln))
 	}
-	for {
-		c, err := ln.Accept()
-		if err != nil {
-			return
+	serve := func(l net.Listener) {
+		for {
+			c, err := l.Accept()
+			if err != nil {
+				return
+			}
+			ip := remoteIP(c)
+			if !lim.acquire(ip) {
+				c.Close()
+				continue
+			}
+			go func(c net.Conn, ip string) {
+				defer lim.release(ip)
+				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos)
+			}(c, ip)
 		}
-		ip := remoteIP(c)
-		if !lim.acquire(ip) {
-			c.Close()
-			continue
-		}
-		go func(c net.Conn, ip string) {
-			defer lim.release(ip)
-			route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos)
-		}(c, ip)
 	}
+	if *hopRange != "" {
+		for _, hp := range hopListeners(*hopRange) {
+			go serve(hp)
+		}
+	}
+	serve(ln)
 }
 
 func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string) {
@@ -422,4 +438,44 @@ func remoteIP(c net.Conn) string {
 		return c.RemoteAddr().String()
 	}
 	return host
+}
+
+// hopListeners opens the extra ports used for port hopping. iptables REDIRECT
+// keeps working as before; this is an alternative that does not need NAT.
+func hopListeners(spec string) []net.Listener {
+	lo, hi, ok := parseHopRange(spec)
+	if !ok {
+		log.Fatalf("cdt: invalid -hop-range %q (want e.g. 20000-20010)", spec)
+	}
+	const maxHopPorts = 64
+	if hi-lo+1 > maxHopPorts {
+		log.Fatalf("cdt: -hop-range spans %d ports, limit is %d", hi-lo+1, maxHopPorts)
+	}
+	var out []net.Listener
+	for p := lo; p <= hi; p++ {
+		ln, err := net.Listen("tcp", fmt.Sprintf("0.0.0.0:%d", p))
+		if err != nil {
+			log.Printf("cdt: hop port %d unavailable: %v", p, err)
+			continue
+		}
+		log.Printf("cdt: hop listening on %d", p)
+		out = append(out, ln)
+	}
+	if len(out) == 0 {
+		log.Fatalf("cdt: -hop-range %q opened no ports", spec)
+	}
+	return out
+}
+
+func parseHopRange(spec string) (int, int, bool) {
+	i := strings.IndexByte(spec, '-')
+	if i <= 0 {
+		return 0, 0, false
+	}
+	lo, err1 := strconv.Atoi(strings.TrimSpace(spec[:i]))
+	hi, err2 := strconv.Atoi(strings.TrimSpace(spec[i+1:]))
+	if err1 != nil || err2 != nil || lo < 1 || hi > 65535 || lo > hi {
+		return 0, 0, false
+	}
+	return lo, hi, true
 }
