@@ -218,9 +218,18 @@ func Classify(probes []Outcome) (string, []string) {
 			return "reset-injected", []string{
 				"the handshake was reset mid-flight; something is terminating the connection",
 			}
-		default:
-			return "tls-blocked", []string{"the TLS handshake failed: " + srvTLS.Detail}
+		case KindTLS:
+			// A clean EOF right after the ClientHello means the peer never saw it:
+			// either the record was dropped upstream or the server closed on its
+			// own handshake timeout. Both point at the ClientHello path.
+			if strings.Contains(strings.ToLower(srvTLS.Detail), "eof") {
+				return "clienthello-dropped", []string{
+					"TCP connects but the handshake ends with EOF instead of a response",
+					"the ClientHello likely never reached the server: upstream dropping or a blocked fronting name",
+				}
+			}
 		}
+		return "tls-blocked", []string{"the TLS handshake failed: " + srvTLS.Detail}
 	}
 	if hasSrv && hasTLS {
 		return "ok", []string{"all probes succeeded; no interference detected at this time"}

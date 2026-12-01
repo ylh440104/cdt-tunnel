@@ -110,3 +110,15 @@ func TestHostOf(t *testing.T) {
 		t.Fatal("bare host changed")
 	}
 }
+
+func TestClassifyClientHelloDropped(t *testing.T) {
+	v, _ := Classify([]Outcome{
+		outcome("inside", KindOK),
+		outcome("outside", KindOK),
+		outcome("server-tcp", KindOK),
+		{Name: "server-tls", Kind: KindTLS, Detail: "EOF"},
+	})
+	if v != "clienthello-dropped" {
+		t.Fatalf("got %s", v)
+	}
+}
