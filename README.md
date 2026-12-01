@@ -1,243 +1,474 @@
-# cdt
+# CDT
 
-自部署的加密隧道。像 hysteria2 / shadowsocks / trojan 一样，自己的机器跑服务端，自己的设备跑客户端。
+自部署的加密隧道工具。服务端运行在自己的服务器上，客户端提供本地 SOCKS5 入口，并可配合 Linux TUN 或 TCP REDIRECT 接入应用流量。
 
-不同之处：它不发明新的握手，而是**借用别人的 TLS 身份**——未通过认证的连接会被原样转发到 SNI 指向的真实站点，所以主动探测看到的是那家真实服务器，不是你的。
+CDT 不要求项目作者提供域名、账号、节点或中继服务。基础连接只需要双方可达的网络、共享密钥和明确的服务器信任配置；在线域名候选发现是可选功能，不是建立隧道的前置依赖。
 
-零第三方协议依赖。传输层只用 RFC 标准：TLS 1.3、HTTP/2、HTTP/1.1、WebSocket。
+[下载预发布产物](https://github.com/ylh440104/cdt-tunnel/releases) · [构建与测试](https://github.com/ylh440104/cdt-tunnel/actions/workflows/build.yml) · [在线 SNI 发现说明](SNI_DISCOVERY.md)
 
-## 特性
+## 功能概览
 
-- 三种传输形态：`h2`（HTTP/2 数据流）、`flv`（HTTP chunked 长连接）、`ws`（WebSocket）
-- 可选的**自实现 TLS 1.3 服务端**，握手字节完全可控（`-owntls`，实验性，见下方限制）
-- 借 SNI 身份：不需要域名、不需要证书签发，未认证流量透传到真站
-- 双身份：一个 TCP 连接的上下行拆到两条独立隧道，可落在不同 IP
-- 客户端多端点、健康探测、自动降权、按体积/时长轮换
-- 端到端 AEAD：X25519 + ChaCha20-Poly1305，CDN 和服务端都读不到内容
-- 流量塑形：四种包长分布（live / video / chat / api）+ 令牌桶限速
-- 零共享默认值：路径、API 前缀、伪装页全部从 secret 派生，每个部署唯一
+- 本地 SOCKS5：支持 TCP CONNECT、UDP ASSOCIATE，可选用户名和密码认证。
+- 多种承载：HTTP/2、HTTP chunked、WebSocket、QUIC，以及实验性的自研可靠 UDP。
+- 会话多路复用：信用流控、连接池、多端点健康检测与失败退避。
+- 会话加密：X25519 密钥交换、基于共享密钥的握手校验、HKDF 派生、ChaCha20-Poly1305 逐帧保护。
+- 服务器信任：TLS 承载支持证书 SHA-256 固定校验和首次使用信任（TOFU）。
+- 流量整形：分片、填充、预设 profile 和字节速率控制。
+- 路径派生：未显式配置时，由共享密钥派生 HTTP 路径等参数。
+- 可选 TCP 透传：对未通过前置认证的连接，根据 SNI 白名单及回落目标决定是否转发。
+- 在线域名候选发现：公开榜单交集、证书与协议验证、独立缓存，不内置第三方站点域名池。
+- 高级接入：上下行分离、跨机加密中继、Linux TUN 和 TCP REDIRECT。
 
-## 快速开始
+这些功能不构成匿名、不可探测、不可封禁或抗 DDoS 保证。协议兼容性、流量统计、目标 IP 和部署配置需要分别验证。
 
-服务端：
+## 传输选择
+
+| 客户端 `-transport` | 底层承载 | 服务端配置 | 当前定位 |
+| --- | --- | --- | --- |
+| `h2` | TLS + HTTP/2 数据流 | `-listen`，同时开启 `-h2` | 建议首先使用的基线 |
+| `flv` | TLS + HTTP/1.1 chunked 长连接 | `-listen` | 客户端当前默认值；使用媒体类型封装，不是真实视频内容 |
+| `ws` | TLS + WebSocket | `-listen` | 通用长连接承载 |
+| `quic` | QUIC + 自定义应用层 | 额外指定 `-quic` UDP 监听地址 | 已接入固定目标速率控制器，需按实际链路测试 |
+| `udp2` | 自定义可靠 UDP + CDT 会话层 | 额外指定 `-udp2` UDP 监听地址 | 实验性，公网吞吐与资源管理仍需完善 |
+
+`quic` 使用由共享密钥派生的 `h3-…` ALPN，不是完整 HTTP/3 服务，也不与浏览器、其他代理协议直接互通。在线发现中的 h3 握手检测不会改变这一点。
+
+`udp2` 的 1316 字节分段不是 SRT 协议实现，不能据此宣称其流量与 SRT 不可区分。它不使用 TLS，不能套用 TLS 证书 pin 的身份验证语义。
+
+TCP 客户端使用 uTLS Chrome 模板，并宣告 `h2,http/1.1`。服务端开启 `-h2` 后，会检查应用层前缀，再交给对应承载处理；这是 CDT 的兼容逻辑，不代表完整浏览器行为复现。
+
+## 环境要求
+
+| 场景 | 要求 |
+| --- | --- |
+| 常规服务端与 SOCKS5 客户端 | 可运行对应 Linux 架构二进制，双方端口可达 |
+| TLS / QUIC | 服务端证书和私钥；客户端配置 pin 或 TOFU |
+| 低端口监听 | 绑定 443 等端口需要相应权限；也可使用 8443 等高端口 |
+| QUIC / udp2 | 防火墙和上游网络允许对应 UDP 端口 |
+| 在线候选发现 | DNS、系统 CA 证书、HTTPS 出站能力；h3 检测还需 UDP 出站 |
+| TUN | Linux `/dev/net/tun`、网络管理权限，使用自动配置时还需 `ip` 命令 |
+| REDIRECT | Linux netfilter 与规则配置权限 |
+| 主模块源码构建 | Go 1.24 或更新的兼容版本，以 `go.mod` 为准 |
+| TUN 模块源码构建 | 独立工具链要求，当前 `tun/go.mod` 声明 Go 1.27.4 |
+
+普通 SOCKS5 模式不需要 root。Android 上的 Linux/proot 环境可以运行匹配架构的客户端，但 proot 中显示的 root 不等于获得 Android 的 TUN 或网络管理权限。
+
+## 获取程序
+
+[Releases](https://github.com/ylh440104/cdt-tunnel/releases) 提供已发布的验证版；[Actions](https://github.com/ylh440104/cdt-tunnel/actions/workflows/build.yml) 保留每次构建的 artifact。预发布版不会自动成为 GitHub 的 latest release。
+
+当前 CI 产物：
+
+| 名称 | 内容 |
+| --- | --- |
+| `cdt-core-linux-arm64` | `cdt_cli`、`cdt_srv`、`cdt_redir` |
+| `cdt-core-linux-amd64` | `cdt_cli`、`cdt_srv` |
+| `cdt-tun-linux-arm64` | `cdt-tun` |
+| `cdt-test-results` | 完整常规测试日志 |
+
+选择与设备架构一致的文件，解压后赋予执行权限：
 
 ```bash
-openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
-  -keyout srv.key -out srv.pem -subj '/CN=node'
-
-openssl rand -hex 32 > /etc/cdt/secret
-
-./cdt_srv -listen :443 -cert srv.pem -key srv.key \
-  -secret-file /etc/cdt/secret \
-  -sni-allow <你要借的域名> \
-  -h2 -owntls
+unzip cdt-core-linux-arm64.zip
+chmod +x cdt_cli cdt_srv cdt_redir
 ```
 
-客户端：
+AMD64 核心包不包含 `cdt_redir`。Release 若附有 `SHA256SUMS`，应核对下载文件；Actions 的测试日志和构建结果可用于核对具体提交，不应把不同提交的程序混作同一轮测试。
+
+## 快速开始：自签证书 + 固定指纹
+
+下面使用 `h2`、TCP 8443 和自签证书建立直连，不依赖在线 SNI 发现或外部回落站点。
+
+`node.invalid` 只用于这个固定指纹示例的本地证书名称。客户端连接的是 `-server` 指定的 IP，不要求这个名称能在公网解析，也不把它用作外部透传目标。
+
+### 1. 在服务端准备证书与密钥
 
 ```bash
-./cdt_cli -listen 127.0.0.1:1080 \
-  -server <服务器IP>:443 \
-  -sni <同一个域名> \
+umask 077
+mkdir -p "$HOME/.config/cdt"
+openssl req -x509 -newkey rsa:2048 -nodes -days 365 \
+  -keyout "$HOME/.config/cdt/server.key" \
+  -out "$HOME/.config/cdt/server.pem" \
+  -subj '/CN=node.invalid' \
+  -addext 'subjectAltName=DNS:node.invalid'
+openssl rand -hex 32 > "$HOME/.config/cdt/secret.txt"
+openssl x509 -in "$HOME/.config/cdt/server.pem" -noout -fingerprint -sha256 \
+  | cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'
+```
+
+最后一行输出客户端需要的 pin：叶证书 DER 内容的 SHA-256，小写十六进制，无冒号；不是公钥 SPKI 指纹。
+
+通过可信渠道将 `secret.txt` 和证书指纹交给客户端。服务端私钥 `server.key` 不需要复制到客户端，也不要将这些文件提交到仓库。
+
+### 2. 启动服务端
+
+```bash
+./cdt_srv \
+  -listen 0.0.0.0:8443 \
+  -cert "$HOME/.config/cdt/server.pem" \
+  -key "$HOME/.config/cdt/server.key" \
+  -secret-file "$HOME/.config/cdt/secret.txt" \
+  -h2 \
+  -profile bulk
+```
+
+放行服务器 TCP 8443。这个最小配置没有开启未认证 TCP 透传：空 SNI 白名单不会影响已经通过 CDT 前置认证的连接，但不会替普通浏览器请求建立外部回落连接。
+
+### 3. 启动客户端
+
+先在客户端创建 `$HOME/.config/cdt/`，将同一份 `secret.txt` 放入该目录并限制读取权限。下面的交互命令适用于 Bash：
+
+```bash
+read -r -p "服务器 IP: " SERVER_IP
+read -r -p "证书 SHA-256: " CERT_PIN
+./cdt_cli \
+  -listen 127.0.0.1:1080 \
+  -server "${SERVER_IP}:8443" \
+  -sni node.invalid \
   -transport h2 \
-  -secret-file /etc/cdt/secret \
-  -tofu /etc/cdt/pin \
-  -conns 4 -profile live -rate 6000000 \
-  -strict
+  -secret-file "$HOME/.config/cdt/secret.txt" \
+  -pin "$CERT_PIN" \
+  -conns 1 \
+  -profile bulk
 ```
 
-`-tofu` 会在首次连接时记录服务器证书指纹，之后每次校验。也可以直接用 `-pin <sha256>` 写死。
+IPv6 地址作为 `host:port` 使用时需要方括号。`bulk` 配合默认 `-rate 0` 不施加应用层速率上限，适合先检查连接；这不代表链路吞吐没有上限。
 
-不传 `-path` / `-flv-path` 时，路径由 secret 派生，两端自动一致——**不要配死路径**，那是共享指纹。
-
-## 域名怎么选
-
-可以手动配置，也可以使用[在线域名候选发现](SNI_DISCOVERY.md)。`cdt_cli -sni-list -sni-probe-alpn h2` 会从可配置的公开榜单取得候选，验证证书与 ALPN 后输出结果；不再内置第三方域名池，不抓取其他用户通信。发现结果仍需与服务端白名单、证书信任配置协调。
-
-SNI 随机化不等于匿名，也不意味着封锁必然影响该域名的真实服务。域名、目标 IP、协议行为和流量统计可以联合分析；以下项目只是兼容性参考，不是抗识别保证。
-
-要求：
-
-1. 日活大，封它代价高
-2. 你机房所在的 ASN 里也有它的节点（一致性更好）
-3. A 记录数量多（被抽检时“某个 IP 不在列表里”相对不显眼）
-4. 支持 TLS 1.3 + HTTP/2
-
-查法：
+验证本地 SOCKS5：
 
 ```bash
-dig +short <候选域名> | head -5
-whois -h whois.cymru.com " -v <上面返回的某个IP>"
+curl --proxy socks5h://127.0.0.1:1080 https://example.com/
 ```
 
-**不要照抄任何文档里的示例域名。** 所有人用同一个域名，那个域名就成了可枚举的目标。
+`socks5h` 将目标域名交给代理端解析。这里的目标站点只用于演示请求，并非项目依赖。
 
-## 传输形态
+### 4. 需要时改用 TOFU
 
-| 形态 | 外形 | 适合 |
-|---|---|---|
-| `h2` | HTTP/2 请求，`:path` 为媒体文件 | 默认推荐 |
-| `flv` | `GET` + chunked，`Content-Type: video/x-flv` | 直播类身份 |
-| `ws` | WebSocket 升级 | 通用兜底 |
+将客户端 `-pin` 参数替换为：
 
-服务端同时支持三种，客户端用 `-transport` 选。开 `-h2` 后服务端接受 `h2`；客户端 ALPN 恒为 `h2,http/1.1`，具体传输由首字节判定。
-
-## 双身份
-
-上下行分别走两条隧道：
-
-```bash
-./cdt_cli ... \
-  -server <A机>:443 -sni <下行域名> -transport h2 -profile live -rate 6000000 \
-  -up-server <B机>:443 -up-sni-pool <上行域名> -up-transport ws -up-profile chat -up-rate 500000
+```text
+-tofu /path/to/cdt/pin.txt
 ```
 
-A 机需要开中继口：
+TOFU 在第一次连接时保存服务器证书指纹，后续连接要求一致。首次连接必须处于可信环境；它不能单独证明第一次遇到的服务器身份。证书轮换会改变 pin，应先通过可信渠道确认新证书，而不是遇到 mismatch 就删除记录。
+
+## 使用 QUIC
+
+在上述服务端配置基础上增加 UDP 监听：
 
 ```bash
-./cdt_srv -listen :443 ... -relay 10.0.0.2:9443 -relay-secret <另一个随机串>
+./cdt_srv \
+  -listen 0.0.0.0:8443 \
+  -quic 0.0.0.0:8445 \
+  -cert "$HOME/.config/cdt/server.pem" \
+  -key "$HOME/.config/cdt/server.key" \
+  -secret-file "$HOME/.config/cdt/secret.txt" \
+  -h2 \
+  -profile bulk
 ```
 
-B 机指向 A：
+客户端改用 `-server "${SERVER_IP}:8445" -transport quic`，保留相同 secret、SNI 和 pin。额外放行 UDP 8445；TCP 8443 与 UDP 8445 是独立监听。也可以由部署者选择让 TCP 和 UDP 共用 443 这个端口号。
+
+当前实现包含：
+
+- vendored quic-go v0.48.2，负责 QUIC 握手、流控与丢包恢复。
+- 项目内的固定目标速率控制器，窗口按速率、平滑 RTT 和增益计算，配合 pacing。
+- 应用请求的 8 MiB UDP 收发缓冲；实际值受系统限制，不保证操作系统授予全部大小。
+- 启用路径 MTU 探测，不固定所有数据包为同一长度。
+
+`CDT_RATE_BPS` 控制该控制器的目标参数，实际单位是字节/秒，默认 `6250000`，名义上对应 50 Mbps。它不是严格线速上限：pacer 存在增益和突发预算，重传、协议开销及多连接也会影响观测速率。它与应用层 `-rate` 是两套控制，不能混为一谈。
+
+这不是对其他项目拥塞控制实现的完整复刻，也没有保证达到某个固定下载速度。当前初始化会自动启用该控制器；不要把 `CDT_BRUTAL=0` 当作关闭方法，源码判断的是环境变量是否非空。
+
+QUIC 监听没有实现 TCP 路径中的未认证透传。它使用自定义应用层与自定义 ALPN，不能将“使用 QUIC/TLS”描述为“就是普通 HTTP/3”。
+
+## 在线 SNI 候选发现
+
+CDT 不再内置第三方站点域名池。需要自动取得候选时，可以显式启用在线发现：
 
 ```bash
-./cdt_srv -listen :443 ... -peer 10.0.0.1:9443 -relay-secret <同一个串>
+./cdt_cli -sni-list -sni-probe-alpn h2
+./cdt_cli -sni-list -sni-probe-alpn h3 -sni-refresh
 ```
 
-中继链路是 AEAD 加密 + 时间戳 + 一次性 nonce。上下行落在不同 ASN，各自符合真实比例。
+该模式只输出 JSON，不要求 server、secret 或 pin，也不启动 SOCKS5 隧道。
 
-## 安全模型
+发现流程：
 
-| 项 | 实现 |
-|---|---|
-| 内容机密性 | X25519 ECDH + ChaCha20-Poly1305 逐帧 |
-| 服务器认证 | 证书 pin / TOFU，不匹配即断 |
-| 抗重放 | SID 150s、token 330s 一次性缓存，绑定客户端 IP |
-| 传输版本 | 仅 TLS 1.3 |
-| 中继滥用 | SNI 白名单，默认拒绝；拒 IP 字面量；单连接 64 KB 上限 |
-| 不可用性 | 每 IP 并发上限、2.5s 握手超时 |
-| 密钥管理 | 支持 `-secret-file`，不出现在进程列表 |
+1. 通过 HTTPS 读取 Tranco 和 Cisco Umbrella 的公开排名数据。
+2. 只接受两个来源中完整主机名一致的条目，不自动拼接 `www` 或扩大到任意子域。
+3. 使用 Public Suffix List 按注册域名去重。
+4. 检查 DNS 地址，并验证候选服务器的证书链、证书域名和所选 ALPN。
+5. 仅缓存本轮验证成功的结果；全部失败则明确报错，不退回硬编码列表。
 
-不写 `-pin` 也不写 `-tofu` 时客户端**拒绝启动**——不允许“默认信任任何人”。
+这是公开数据源发现与有限握手检查，不是监听其他用户的通信。排名不是公司归属证明，双源交集也不等于可信认证。
 
-## 隐蔽性
+### 选择与缓存
 
-已对齐：TLS ClientHello 指纹（uTLS Chrome + GREASE）、ServerHello（`-owntls` 自实现）、ALPN、HTTP/2 帧节奏、请求头、内容类型、包长分布、速率曲线、连接寿命、握手与探测的时间抖动、路径与伪装页。
+| 参数 | 行为 |
+| --- | --- |
+| `-sni discover` | 从当前已验证池中按 secret 和协议稳定选择一个名称 |
+| `-sni auto` / `-sni probe` | 与 discover 使用同一在线发现流程 |
+| `-sni random` | 每次客户端启动时随机选择一个已验证候选，不在连接中途切换 |
+| `-sni-pool` | 使用手动填写的逗号分隔列表，连接池按轮转方式选择；不是在线发现开关 |
+| `-sni-refresh` | 强制刷新，失败报错，不覆盖原有成功缓存 |
+| `-sni-probe-alpn` | `auto`、`h2`、`h3`、`http/1.1` 或 `tls` |
+| `-sni-source` / `-sni-check-source` | 替换两个兼容的 HTTPS ZIP/CSV 排名来源 |
+| `-sni-cache-dir` | 自定义缓存目录 |
+| `-sni-limit` | 候选数量，默认 120，上限 256 |
+| `-sni-timeout` | 总超时，默认 75 秒 |
 
-未对齐，也无法用代码解决：
+默认使用 4 个并发工作线程，握手阶段预算为 20 秒。自动协议筛选中，`-transport h2` 对应 h2，`quic` 对应 h3，其余对应 http/1.1；这只是候选筛选，不修改 CDT 的线协议。
 
-- **ASN 一致性**：服务器 IP 属于哪家，改不了。只能靠选机房。
-- **DNS 记录成员**：对方解析你借的域名，你的 IP 不在 A 记录里。这条永远为假，只能靠选 A 记录多的域名降低抽检概率。
+缓存位于用户缓存目录的 `cdt/` 下，有效期七天，按来源、ALPN 和候选上限分别隔离。旧版 `cdt-sni-pool.json` 不再读取。不传 `-sni` 时，客户端保留连接端点默认行为，不自动选取第三方域名。
 
-## 全局代理
+发现结果验证的是候选域名自己的服务器，不是你的 CDT 服务端。它不会赋予你的服务器该域名的证书，不会修改 pin，也不会自动放宽 TCP 透传白名单。配置在线选择时，应先核对两端实际行为。
 
-两种方式，都只在有 root 的设备上用：
+完整参数、缓存格式和边界见 [SNI_DISCOVERY.md](SNI_DISCOVERY.md)。
+
+## TCP 未认证透传与前置代理
+
+直连 TCP 入口会读取 ClientHello 并检查 CDT 前置认证。未通过时，才进入可选的透传分支。
+
+| 服务端参数 | 作用 |
+| --- | --- |
+| `-sni-allow` | 允许未认证透传的 SNI 名称，逗号分隔 |
+| `-fallback` | 固定 TCP 回落目标 `host:port`；未指定时使用获准 SNI 的 443 端口 |
+| `-pass-max` | 透传复制预算，当前默认每方向 1048576 字节 |
+| `-handshake-ms` | 入口读取 ClientHello 的超时，默认 2500ms |
+| `-max-conn-per-ip` | TCP 入口路由阶段的来源 IP 并发限制，默认 16 |
+| `-allow-any-sni` | 放宽空白名单时的透传限制，不建议直接对公网开启 |
+
+`-sni-allow` 不是所有传输的通用认证白名单，不能用它推断 QUIC 或 udp2 的行为。回落透传仍连接真实目标、消耗服务器资源；域名检查也不等于完整的目标地址访问控制。公网部署应保留明确白名单，并结合出站防火墙限制目标范围。
+
+`-camo` 配置应用层展示内容，`-fronted` 用于受信任前置代理场景，`-plain` 用于由前置代理终止 TLS 的场景。这些选项不是最小直连部署所必需。开启前置模式后，应只允许可信代理访问后端，不能无条件信任来自公网的转发头；明文后端也不应直接暴露到不可信网络。
+
+未认证连接的响应取决于具体路径和配置，并不保证每种请求都返回某个外部站点的证书或页面。当前没有通用 QUIC 透传、ECH 或“普通浏览器 HTTP/3 站点”模式。
+
+## 常用客户端配置
+
+| 参数 | 默认值 | 说明 |
+| --- | --- | --- |
+| `-listen` | `127.0.0.1:1080` | 本地 SOCKS5 监听地址 |
+| `-server` | 必填 | 单个或逗号分隔的多个服务端点 |
+| `-transport` | `flv` | 承载选择；建议首次部署显式指定 h2 |
+| `-secret-file` | 空 | 从文件读取共享密钥，优先于命令行 secret |
+| `-pin` / `-tofu` | 空 | TLS 承载的服务器证书信任配置 |
+| `-conns` | `4` | 会话池大小；排障和单流测速建议先用 1 |
+| `-probe` | `30` | 后台端点健康检测基准间隔，单位秒；非正值仍回到默认间隔 |
+| `-dial-jitter` | `150` | 新建连接前的随机等待上限，单位毫秒 |
+| `-socks-user` / `-socks-pass` | 空 | SOCKS5 用户名和密码认证 |
+| `-budget` | `0` | 客户端会话发送字节预算，0 不启用 |
+| `-max-age` | `0` | 会话轮换年龄，单位秒，0 不启用 |
+| `-strict` | `false` | 将配置检查警告视为启动阻断条件 |
+
+多端点会做健康检测和失败退避，但不是多个服务器同时给单个下载做条带化传输。增加 `-conns` 也不保证单个请求更快。
+
+会话轮换不是透明连接迁移：旧会话关闭可能影响其承载的活动流，长连接业务应谨慎启用预算和最大年龄。
+
+SOCKS5 默认只绑定本机。若改为局域网监听，应同时配置认证和防火墙。当前 UDP ASSOCIATE 返回的 UDP 入口绑定本机回环，不能据此宣称支持任意远程 SOCKS5 UDP 客户端；SOCKS5 UDP 分片也不支持。
+
+`-cdn` 是 TCP 前置部署的特殊信任模式，不能用来跳过自签证书错误；不要将该选项当作 QUIC 的 pin/TOFU 替代品。
+
+## 分片与速率控制
+
+| profile | 设计用途 |
+| --- | --- |
+| `bulk` | 大块连续传输 |
+| `video` | 以较大分片为主的传输 |
+| `live` | 直播类参考分布 |
+| `api` | 较多小消息的请求响应 |
+| `chat` | 小消息交互，尚缺同等程度的真实样本校准 |
+
+服务端与客户端均可配置 `-profile`、`-rate`、`-pad-min` 和 `-pad-max`。当前默认 profile 是 video。
+
+`-rate` 的单位是字节/秒，不是 bit/s：`6250000` 名义上等于 50 Mbps，`0` 表示不启用该层限速。计量对象包含 CDT 内层封装，不是所有链路开销。客户端按会话建立整形器，多连接合计速度不能简单视为一个 rate；服务端的整形器由其会话共享。
+
+profile 是分片和填充策略，不会生成真实视频内容，也不是完整的播放器 ABR 模型。较多填充和较小分片会增加开销；固定速率、随机填充或轮换本身都不保证流量不可分类。
+
+## 上下行分离与跨机中继
+
+客户端设置 `-up-server` 后，可把 TCP 流的上行与下行分配给独立会话。相关参数包括 `-up-sni-pool`、`-up-transport`、`-up-profile`、`-up-rate`。
+
+跨机部署时：
+
+- A 为目标连接的出口与下行节点，通过 `-relay` 开启中继监听。
+- B 为上行节点，通过 `-peer` 指向 A 的中继地址。
+- A、B 使用相同的独立 `-relay-secret`，不要留空或与公开示例共用。
+- 客户端的主端点指向 A，`-up-server` 指向 B；两个入口均需配置匹配的 CDT 会话密钥和证书信任。
+
+中继链路有单独的 AEAD 封装、时间戳和 nonce 校验。建议只在私网或受控防火墙范围内开放中继端口。此能力改变路由结构，不自动隐藏流量关联；当前也没有独立的上行 pin 参数，不同证书节点需要先解决信任配置兼容性。
+
+## Linux 全局接入
+
+先启动本地 SOCKS5 客户端，再选择一种接入方式。首次使用应准备带外管理或回滚手段，避免路由环路影响 SSH 和服务器连接。
+
+### TUN
 
 ```bash
-# TUN（覆盖 TCP + UDP + ICMP），需要 /dev/net/tun
-cd cdt-tun && go build ./cmd/cdt-tun
-./cdt-tun -tun tun0 -gateway 10.7.0.1 -socks 127.0.0.1:1080 -setup
+./cdt-tun -tun tun0 -gateway 10.7.0.1 -socks 127.0.0.1:1080
+```
 
-# REDIRECT（仅 TCP，零依赖）
+默认不自动修改系统路由。`-setup` 会配置 TUN 地址、接口状态和两条 IPv4 `/1` 路由；使用前必须为 CDT 服务端 IP 保留直连出口，避免隧道自身再被送回 TUN。
+
+当前适配实现了 TCP/UDP 转发，不包含 ICMP 转发。自动配置不接管 DNS，也不提供完整 IPv6 路由与泄漏防护方案。进程异常退出后应检查残留路由，不把 `-setup` 当作可直接套用到所有机器的全局网络配置。
+
+### TCP REDIRECT
+
+```bash
 ./cdt_redir -listen 127.0.0.1:7891 -socks 127.0.0.1:1080
-./cdt_redir -rules    # 打印需要的 iptables 命令
+./cdt_redir -rules
 ```
 
-TUN 部分在独立模块里，需要 Go 1.27+（gvisor 依赖）。主模块只需 Go 1.24。
+`-rules` 只打印规则，不自动应用。输出需根据本机网络调整，特别是代理自身、服务端 IP、管理连接以及 IPv6 的绕过规则。REDIRECT 模式只处理 TCP；不要原样复制规则后再排查回环问题。
 
-## 构建
+## 安全与信任边界
+
+- CDT 会话加密保护客户端到 CDT 服务端之间的内容。出口服务端会解密并连接目标，因此能看到代理目标和未经应用层加密的数据；需要到目标站点的端到端机密性时，仍需 HTTPS 等应用层加密。
+- 直连 TLS 承载默认要求 pin 或 TOFU。在线候选验证使用系统 CA 和域名校验，它与隧道的 pin/TOFU 是不同步骤。
+- 共享密钥参与握手和派生，使用足够长的随机值，并通过可信渠道分发。`-secret-file` 避免把密钥直接写在命令行中，但仍需正确设置文件权限。
+- TCP 前置 SID、HTTP token 和跨机中继有重放检查；不能据此推断所有模式都拥有相同前置认证机制。
+- 自实现 TLS 服务端 `-owntls` 是实验功能，不是默认选项。部分握手与向量测试通过不等于完整 TLS 实现审计。
+- 数据长度、方向、连接时间、目标地址和部分握手元数据仍可能可见。没有 ECH 时，QUIC Initial 也不能视为隐藏 ClientHello 的保密层。
+- 使用第三方 SNI 不改变目标 IP 归属，不使封锁必然影响该公司的正常业务。没有“开源后绝不可能按特征封禁”的承诺。
+- 进程级限流与白名单不能抵御链路容量型 DDoS；自部署端点的网络可用性由实际部署环境决定。
+
+## 验证记录
+
+### 在线发现验证版
+
+[`afb37b7` 验证版](https://github.com/ylh440104/cdt-tunnel/releases/tag/sni-discovery-afb37b7) 已发布 ARM64、AMD64 核心包、测试日志、校验和及报告。
+
+对应 [CI 记录](https://github.com/ylh440104/cdt-tunnel/actions/runs/46539195521)：54 项常规测试通过、0 项失败，SNI race 检测通过。QUIC 吞吐基准未在该轮启用，不能把 CI 成功当作最新公网速度验收。
+
+北京时间 2026 年 12 月 1 日的手机 ARM64 实测：
+
+| 项目 | 结果 | 耗时 |
+| --- | --- | --- |
+| h2 在线发现 | 120 个候选中 27 个通过验证 | 34.025 秒 |
+| h2 缓存读取 | 27 个，结果一致 | 47ms |
+| h3 在线发现 | 120 个候选中 10 个通过验证 | 36.335 秒 |
+| h3 缓存读取 | 10 个，结果一致 | 64ms |
+| 超时、非法来源、非法 ALPN、超额候选数 | 均返回错误 | — |
+
+握手阶段设置了时间预算，未入选可能是未轮到、超时或校验失败，不能直接判为站点不支持协议。缓存测试使用不可用的 HTTP/HTTPS 代理检查其不依赖榜单下载，不是抓包意义上的完全离线证明。
+
+### 传输调优历史
+
+以下是开发期间约 20 MB 文件测试的历史记录，不是当前版本在所有环境下的保证值，也不是同一时段的完整横向对照：
+
+| 实现与场景 | 记录 |
+| --- | --- |
+| h2，未额外注入丢包 | 约 2.81 MB/s |
+| h2，注入 3% 丢包 | 约 2.10 MB/s |
+| 早期 QUIC 控制器版本 | 约 0.26–0.36 MB/s |
+| 后续 QUIC 固定目标速率版本，两次连续下载 | 约 1.68 / 1.76 MB/s |
+| 自研 udp2 公网调试 | 多轮约 0.05–0.20 MB/s，仍不达标 |
+
+网络时段、端口、系统调度和负载均会影响结果。现有证据不足以把剩余差距完全归因为 CPU 或路径 MTU，也不能按服务器负载比例外推出一个“归一化速度”。
+
+历史 video profile 抓包中，大分段占比为 98.27%，小于 200 字节的分段占比为 0.23%。这些是特定环境下的包长统计，不是“98.27% 的隐蔽性”，更不是完整指纹一致性证明。
+
+## 构建与测试
+
+建议使用仓库 GitHub Actions 构建：主模块测试、SNI race 检测和二进制产物由同一提交产生，TUN 模块独立构建。当前 workflow 会上传 artifact；Release 则只在显式发布版本时提供，不是每次 push 都自动发布。
+
+本地或 CI 的主模块构建命令：
 
 ```bash
-go build -o cdt_srv ./cmd/server
-go build -o cdt_cli ./cmd/client
-go build -o cdt_redir ./cmd/redir
+go build -mod=vendor -trimpath -o cdt_srv ./cmd/server
+go build -mod=vendor -trimpath -o cdt_cli ./cmd/client
+go build -mod=vendor -trimpath -o cdt_redir ./cmd/redir
 ```
 
-交叉编译到 arm64：
+交叉构建示例：
 
 ```bash
-GOOS=linux GOARCH=arm64 CGO_ENABLED=0 go build -trimpath -ldflags '-s -w' -o cdt_srv ./cmd/server
+GOOS=linux GOARCH=arm64 CGO_ENABLED=0 \
+  go build -mod=vendor -trimpath -ldflags '-s -w' -o cdt_cli ./cmd/client
 ```
 
-仓库里的 GitHub Actions 会跑 vet + 全部测试，并产出 arm64 二进制。
+主模块的 `vendor/` 包含 quic-go 的本地修改，不要无审查地重新生成 vendor 或绕过它，否则可能丢失控制器补丁、改变性能行为。依赖更新应同时复核补丁与回归测试。
 
-## 项目结构
+TUN 位于独立 Go 模块：
 
+```bash
+cd tun
+go build -trimpath -o cdt-tun ./cmd/cdt-tun
 ```
-cdt/
-├── ws.go          RFC 6455 手写实现
-├── h2.go          最小 HTTP/2 帧层
-├── flv.go         HTTP chunked 传输
-├── tls13.go       自实现 TLS 1.3 服务端（-owntls）
-├── crypto.go      X25519 + HKDF + ChaCha20-Poly1305
-├── session.go     多路复用、信用流控、数据报模式
-├── frame.go       帧编解码、包长分布、令牌桶
-├── sniff.go       ClientHello 解析
-├── pair.go        双身份配对
-├── peer.go        跨机中继（AEAD + 防重放）
-├── replay.go      SID / token 一次性缓存
-├── camopage.go    伪装页派生
-├── path.go        路径与 API 前缀派生
-└── cmd/
-    ├── server/    双面 443、白名单、限流
-    ├── client/    SOCKS5、连接池、探测、双身份
-    └── redir/     REDIRECT 透明代理
+
+测试命令：
+
+```bash
+go vet ./...
+CDT_UDP2=1 go test -timeout 3m -count=1 -v ./...
+go test -race -timeout 60s -count=1 -run '^TestSNI' .
+CDT_BENCH=1 go test -timeout 2m -count=1 -run '^TestQUICRawThroughput$' .
 ```
+
+race 检测需要支持的平台及相应 C 工具链，项目 CI 在 Linux AMD64 上执行。在线发现回归测试使用受控输入，不依赖公共站点实时可用性；真实网络测试另用 `-sni-list` 验证。
+
+## 日志与排障
+
+| 现象 | 优先检查 |
+| --- | --- |
+| 提示必须提供 pin 或 TOFU | 确认信任参数；不要使用特殊前置选项绕过校验 |
+| `pin mismatch` | 是否更换证书、连接了错误端点，或混用了节点证书 |
+| TCP 可达但隧道失败 | secret、传输选择、服务端 `-h2`、派生路径是否一致 |
+| QUIC 无法连接 | UDP 监听、防火墙、路径可达性、两端 secret 与证书 pin |
+| 普通浏览器请求被断开 | 最小直连配置默认不提供未认证透传，不代表隧道不可用 |
+| 没有候选通过验证 | 系统 CA、DNS、榜单下载、总超时和协议筛选；h2 与 h3 能力不能互相代替 |
+| 在线发现与预期名单不同 | 榜单、地点与网络状态会变化；可检查 JSON 来源、时间和缓存状态 |
+| 使用多连接后更慢 | 回到 `-conns 1` 做同时间段对照，不先假设 CPU 或网络限速 |
+| TUN 启动后失联 | 服务端 IP 是否绕过 TUN、路由是否回环、是否误接管管理连接 |
+| udp2 重传多或内存增长 | 该传输仍属实验状态，限制测试范围，优先回到 h2 基线 |
+
+`CDT_TRACE=1` 可启用会话帧统计；服务端安装了 `SIGUSR1` 导出处理器，对服务端发送该信号可输出统计。不要把这条操作直接用于未安装处理器的客户端。
+
+`CDT_U2STATS=1` 开启 udp2 调试统计，只建议短时排障。日志可能包含目标、连接元数据和配置线索，分享日志前先检查敏感信息。
 
 ## 已知限制
 
-- 自实现 TLS 1.3 的 ServerHello 已按真实站点逐字段对齐：legacy_version、32 字节 session_id 回显、扩展顺序 key_share 在 supported_versions 之前、扩展数量与长度、密码套件**按客户端列表协商，优先 TLS_AES_256_GCM_SHA384**，与 OpenSSL / nginx 默认一致
-- 自实现 TLS 1.3 有 RFC 5869 HKDF 向量、ServerHello 结构、Go 客户端与 OpenSSL 客户端完整握手四组测试，但没有 KeyUpdate / session ticket / 0-RTT，也没有 RFC 8448 全流程向量
-- 客户端 ALPN 恒为 `h2, http/1.1`，与 Chrome 一致；服务端不靠 ALPN 分流，改为读取首字节判定（HTTP/2 preface），因此 `ws` / `flv` / `h2` 三种传输在开 `-h2` 的服务端上都能用
-- SOCKS5 只支持 CONNECT 和 UDP ASSOCIATE，没有 BIND
-- 单条 TCP 连接内仍有队头阻塞（靠多连接缓解）
-- QUIC 传输已实现（`-quic`），但按丢包率自动切换尚未做，需手动选 `-transport quic`
+- QUIC 是自定义应用层，不是完整 HTTP/3；没有 QUIC 未认证透传、端口跳跃或 ECH 的已完成实现。
+- `udp2` 的公网性能、连接回收、缓存上界和错误恢复仍需完善，不建议作为长期公网部署的默认传输。
+- 自实现 TLS 缺少 KeyUpdate、session ticket、0-RTT 等能力，不能替代完整 TLS 栈。
+- SOCKS5 不支持 BIND；UDP ASSOCIATE 的回环地址和分片限制需结合使用场景评估。
+- 单个有序承载流内仍可能发生队头阻塞；多路复用或 QUIC 的存在不自动消除 CDT 单流中的阻塞。
+- 不提供跨协议自动无损迁移、完整系统 DNS 接管或所有平台的全局代理安装器。
+- 未认证透传、前置代理、TCP/QUIC/udp2 的认证路径不同，不能只看一个选项就推断全部安全行为。
+- 当前没有完整的独立安全审计或覆盖所有网络条件的性能验收。
 
-包长分布中的 `live` profile 来自实测：在一台 VPS 上抓取真实 HLS 直播与 1080p 点播的下行分段，1080p 中 99.6% 的分段为满 MSS（1424 字节），据此把 `live` 的满尺寸权重从 86% 提到 97%。
+## 项目结构
 
-包长分布（`live` / `video` / `bulk` / `api`）全部来自实测抓包，不是估算值。方法：在 VPS 上关闭 GRO 后用原始套接字抓下行 TCP 分段，按 MSS 还原被合并的包，统计满包/中间尺寸/碎包比例。
+```text
+.
+├── cmd/
+│   ├── client/          SOCKS5、端点选择、连接池与双向分离
+│   ├── server/          TCP 入口、TLS、透传和各传输监听
+│   └── redir/           Linux TCP REDIRECT 入口
+├── tun/                独立 TUN 模块与用户态网络栈适配
+├── ws.go               WebSocket 承载
+├── h2.go               HTTP/2 帧层
+├── flv.go              HTTP chunked 承载
+├── quic.go             QUIC 连接封装
+├── udp2.go             实验性可靠 UDP
+├── crypto.go           会话握手、密钥派生与 AEAD
+├── session.go          多路复用与信用流控
+├── frame.go            帧编码、分片、填充与限速
+├── sniff.go            TCP ClientHello 解析
+├── tls13.go            实验性 TLS 1.3 服务端
+├── sni_pool.go         域名规范化、选择与握手验证
+├── sni_discover.go     在线候选交集与缓存
+├── pair.go             上下行配对
+├── peer.go             跨机加密中继
+├── replay.go           重放检查
+├── vendor/             主模块依赖及 quic-go 本地补丁
+├── SNI_DISCOVERY.md     在线发现详细说明
+└── .github/workflows/  构建、测试与 artifact 上传
+```
 
-| 场景 | 满包(>=1300) | 中间(200-1300) | 碎包(<200) | 均值 |
-|---|---|---|---|---|
-| 25MB 大文件下载 | 99.03% | 0.44% | 0.52% | 1414 |
-| 1080p 点播(HLS) | 99.59% | 0.18% | 0.22% | 1420 |
-| 1Mbps 直播(HLS) | 66.58% | 16.26% | 17.16% | 1054 |
-| HTTPS JSON API | 28.91% | 26.53% | 44.56% | 604 |
+## 参与开发
 
-对应的 profile 权重即由这张表推导。`chat` 仍未实测。
+提交问题时请附上提交号或 Release 名称、系统架构、所用传输、已脱敏参数和复现步骤。性能报告应同时记录文件大小、完成校验、总耗时、速率单位、并发数和网络条件；对照测试尽量在同一时间段、同一链路完成。
 
-### 端到端实测
-
-profile 校准只保证"参考数据"，不保证"我们真的发成这样"。验证方法：CI 额外产出 linux/amd64 二进制，在 VPS 上以 `lo` 为链路（先关 GSO/TSO/GRO，否则内核会把多个 TLS 记录合成超 MTU 的大包），用原始套接字抓下行 TCP 分段。
-
-修复前后的 `-profile video` 下行分布：
-
-| 指标 | 真实 1080p | 修复前 | 最终 |
-|---|---|---|---|
-| >=1300 | 99.59% | 89.4% | 98.27% |
-| 200-1300 | 0.18% | 6.2% | 1.50% |
-| <200 | 0.22% | 4.4% | 0.23% |
-
-修复前数据帧是 32 KB，远大于 profile 的主尺寸，shaper 只会把小帧补大、不会切大帧，结果每个 32 KB 写入被 TCP 切成若干个满包加一个余数包，余数包占比约 4~6%，与真实视频的 0.2% 差一个数量级。修法是让分片尺寸跟随 profile 主尺寸并预留信封与 TLS 开销，使一次写入正好落在一个 MSS 内。
-
-
-统一帧尺寸的做法：relay 每次写入 32 KB，会被切成 23 个满块加一个残块，残块若按 profile 目标填充就会产生第二峰。改为把残块也补到"满块的加密后尺寸"（分片 + 帧头 7 + 封套 8 + AEAD 16），所有帧输出同一尺寸，链路层也就只剩单峰。
-
-可用 `CDT_TRACE=1` 启动并在进程上发 `SIGUSR1`，导出按帧类型统计的整形后尺寸。
-
-### QUIC 传输的实测状态
-
-在真实链路上（手机 ⇄ 香港 VPS，20 MB 文件）测得：
-
-| 传输 | 无丢包 | 3% 丢包 |
-|---|---|---|
-| h2（TCP） | 2.81 MB/s | 2.10 MB/s |
-| quic（UDP） | 0.26 MB/s | 0.23 MB/s |
-
-在服务器上用同一份二进制做环回测量，QUIC 能跑到 **4.11 MB/s**，说明实现本身没有致命缺陷。但同一二进制在真实链路上只有 0.26 MB/s，把流控窗口放大到 8/64 MB 后也只提升到 0.36 MB/s —— 说明瓶颈不是流控，而是链路上 UDP 被限速或丢弃（该路径上 TCP 能跑 2.81 MB/s，QUIC 只有它的 1/8，且与丢包率几乎无关）。
-
-结论：**在当前状态下不要用 `-transport quic`**，弱网场景直接用 h2，TCP 在 3% 丢包下仍有 QUIC 的 9 倍速度。
-
-## 合规
-
-企业内部穿透、跨境合规业务、红队评估、隐私保护都是正当用途。各国对加密隧道与规避网络管控的规定差异很大，部署前确认所在环境的授权与法律边界。作者不对使用者的行为负责。
+不要在 issue、日志、截图或提交中公开共享密钥、服务器私钥、访问 token 和真实用户数据。协议、身份验证或限速行为的修改应附回归测试，并明确是否影响旧版本兼容性。
