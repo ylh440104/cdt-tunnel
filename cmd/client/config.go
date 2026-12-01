@@ -41,6 +41,7 @@ type config struct {
 	hopFrom    int
 	hopTo      int
 	family     string
+	echConfig  string
 }
 
 func splitList(raw string) []string {

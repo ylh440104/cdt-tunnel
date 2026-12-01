@@ -30,6 +30,7 @@ func main() {
 	sniNoOnline := flag.Bool("sni-no-online", false, "skip rank downloads and verify the seed list only")
 	sniLimit := flag.Int("sni-limit", 60, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
+	echConfig := flag.String("ech-config", "", "base64 ECHConfigList from the server; hides the real SNI")
 	diagMode := flag.Bool("diagnose", false, "probe local, domestic, outside and server reachability, then classify")
 	diagJSON := flag.Bool("diagnose-json", false, "print the diagnosis as JSON")
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
@@ -200,6 +201,7 @@ func main() {
 		sniDisord:  *sniDisord,
 		sniDelay:   *sniDelay,
 		family:     *family,
+		echConfig:  *echConfig,
 		rateMod:    *rateMod,
 		upTrans:    *upTransport,
 	}

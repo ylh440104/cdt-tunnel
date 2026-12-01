@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"crypto/tls"
+	"encoding/base64"
 	"flag"
 	"fmt"
 	"io"
@@ -77,6 +78,8 @@ func main() {
 	quicAddr := flag.String("quic", "", "")
 	udp2Addr := flag.String("udp2", "", "")
 	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
+	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
+	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -110,6 +113,17 @@ func main() {
 		Certificates: []tls.Certificate{crt},
 		MinVersion:   tls.VersionTLS13,
 		NextProtos:   nextProtos,
+	}
+	if *echPublicName != "" {
+		key, kerr := loadOrCreateECHKey(*echKeyFile, *echPublicName)
+		if kerr != nil {
+			log.Fatalf("cdt: ech: %v", kerr)
+		}
+		tcfg.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{
+			{Config: key.Config, PrivateKey: key.PrivateKey},
+		}
+		log.Printf("cdt: ech enabled, outer name %q", key.PublicName)
+		log.Printf("cdt: client -ech-config %s", base64.StdEncoding.EncodeToString(key.List))
 	}
 	sec := []byte(*secret)
 	if *flv == "" {
@@ -275,6 +289,9 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec []byte, fb stri
 		return
 	}
 	sni, sid, _, perr := cdt.ParseClientHello(head)
+	if os.Getenv("CDT_DEBUG_SNI") != "" {
+		log.Printf("cdt: debug hello sni=%q", sni)
+	}
 	authed := perr == nil && cdt.CheckAndMarkSID(sec, sni, sid, remoteIP(c))
 	if frontedMode {
 		authed = true

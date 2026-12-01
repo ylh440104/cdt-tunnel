@@ -3,8 +3,10 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/x509"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	mrand "math/rand/v2"
 	"net"
 	"net/url"
@@ -112,12 +114,21 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.sniSplit > 0 {
 		hs = &sniSplitConn{Conn: raw, splitAt: cfg.sniSplit, disorder: cfg.sniDisord, delay: cfg.sniDelay}
 	}
-	uc := utls.UClient(hs, &utls.Config{
+	ucfg := &utls.Config{
 		ServerName:            sni,
 		NextProtos:            protos,
 		InsecureSkipVerify:    !cfg.cdn,
 		VerifyPeerCertificate: verifyHook(cfg),
-	}, utls.HelloCustom)
+	}
+	if cfg.echConfig != "" {
+		list, derr := base64.StdEncoding.DecodeString(cfg.echConfig)
+		if derr != nil {
+			raw.Close()
+			return nil, fmt.Errorf("cdt: bad -ech-config: %w", derr)
+		}
+		ucfg.EncryptedClientHelloConfigList = list
+	}
+	uc := utls.UClient(hs, ucfg, utls.HelloCustom)
 	if err := uc.ApplyPreset(&spec); err != nil {
 		raw.Close()
 		return nil, err
@@ -126,7 +137,15 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		raw.Close()
 		return nil, err
 	}
-	uc.HandshakeState.Hello.SessionId = cdt.MakeSID([]byte(cfg.secret), sni)
+	sidName := sni
+	if len(ucfg.EncryptedClientHelloConfigList) > 0 {
+		if cfgBytes, cerr := cdt.ECHConfigFromList(ucfg.EncryptedClientHelloConfigList); cerr == nil {
+			if outer, _, _, perr := cdt.ParseECHConfig(cfgBytes); perr == nil && outer != "" {
+				sidName = outer
+			}
+		}
+	}
+	uc.HandshakeState.Hello.SessionId = cdt.MakeSID([]byte(cfg.secret), sidName)
 	if err := uc.MarshalClientHello(); err != nil {
 		raw.Close()
 		return nil, err
