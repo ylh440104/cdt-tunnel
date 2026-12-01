@@ -79,13 +79,13 @@ func normalizeDiscoveryOptions(opts SNIDiscoveryOptions) (SNIDiscoveryOptions, e
 		return opts, errors.New("unsupported SNI probe ALPN")
 	}
 	if opts.Limit <= 0 {
-		opts.Limit = 120
+		opts.Limit = 60
 	}
 	if opts.Limit > 256 {
 		return opts, errors.New("SNI candidate limit exceeds 256")
 	}
 	if opts.Concurrency <= 0 {
-		opts.Concurrency = 4
+		opts.Concurrency = 8
 	}
 	if opts.ProbeBudget <= 0 {
 		opts.ProbeBudget = 20 * time.Second
@@ -387,12 +387,12 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 	candidates = excludeSNI(candidates, verifiedLocal)
 	budget := opts.ProbeBudget
 	if budget <= 0 {
-		budget = time.Duration(len(candidates)) * 800 * time.Millisecond
+		budget = time.Duration(len(candidates)) * 1500 * time.Millisecond
 		if budget < 20*time.Second {
 			budget = 20 * time.Second
 		}
-		if budget > 120*time.Second {
-			budget = 120 * time.Second
+		if budget > 180*time.Second {
+			budget = 180 * time.Second
 		}
 	}
 	probeCtx, probeCancel := context.WithTimeout(ctx, budget)

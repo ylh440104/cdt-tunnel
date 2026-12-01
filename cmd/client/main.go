@@ -23,10 +23,11 @@ func main() {
 	sniCheckSource := flag.String("sni-check-source", cdt.DefaultSNICheckSource, "secondary HTTPS rank archive")
 	sniALPN := flag.String("sni-probe-alpn", "auto", "auto, h2, h3, http/1.1 or tls")
 	sniCache := flag.String("sni-cache-dir", "", "validated candidate cache directory")
+	sniHost := flag.String("sni-host", "", "server IP for host-matched SNI discovery")
 	sniSeed := flag.String("sni-seed", "", "extra fixed candidate domains, comma separated")
 	sniSeedOff := flag.Bool("sni-seed-off", false, "do not use the built-in big-site seed list")
 	sniNoOnline := flag.Bool("sni-no-online", false, "skip rank downloads and verify the seed list only")
-	sniLimit := flag.Int("sni-limit", 120, "maximum online candidates")
+	sniLimit := flag.Int("sni-limit", 60, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
 	path := flag.String("path", "", "")
@@ -73,8 +74,11 @@ func main() {
 	discover := func() (*cdt.SNIDiscoveryResult, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), *sniTimeout)
 		defer cancel()
-		hostIP := ""
+		hostIP := *sniHost
 		for _, ep := range splitList(*server) {
+			if hostIP != "" {
+				break
+			}
 			if h, _, err := net.SplitHostPort(ep); err == nil {
 				if net.ParseIP(h) != nil {
 					hostIP = h
