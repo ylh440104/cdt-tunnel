@@ -56,6 +56,11 @@ func main() {
 	upRate := flag.Int("up-rate", 500000, "")
 	upTransport := flag.String("up-transport", "ws", "")
 	rateMod := flag.Bool("rate-modulate", true, "vary the shaping rate over time instead of a flat line")
+	sniSplit := flag.Int("sni-split", 120, "split the TLS ClientHello at this offset (0 disables)")
+	sniDisord := flag.Bool("sni-split-disorder", false, "send the ClientHello tail before the head")
+	sniDelay := flag.Duration("sni-split-delay", 0, "delay between ClientHello fragments")
+	portHop := flag.String("port-hop", "", "random destination port per connection, e.g. 20000-30000")
+	family := flag.String("family", "auto", "auto, 4 or 6")
 	noReuse := flag.Bool("no-reuse", false, "open a fresh tunnel session per proxied connection")
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
@@ -184,10 +189,26 @@ func main() {
 		upProfile:  *upProfile,
 		upRate:     *upRate,
 		noReuse:    *noReuse,
+		sniSplit:   *sniSplit,
+		sniDisord:  *sniDisord,
+		sniDelay:   *sniDelay,
+		family:     *family,
 		rateMod:    *rateMod,
 		upTrans:    *upTransport,
 	}
 
+	if *portHop != "" {
+		lo, hi, ok := parsePortRange(*portHop)
+		if !ok {
+			log.Fatalf("cdt: invalid -port-hop %q (want e.g. 20000-30000)", *portHop)
+		}
+		cfg.hopFrom, cfg.hopTo = lo, hi
+	}
+	switch cfg.family {
+	case "auto", "4", "6":
+	default:
+		log.Fatalf("cdt: invalid -family %q (want auto, 4 or 6)", cfg.family)
+	}
 	if reportWarnings(validate(cfg), *strict) {
 		return
 	}

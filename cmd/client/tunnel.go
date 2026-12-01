@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/url"
 	"os"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -20,6 +21,12 @@ import (
 
 func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	cfg := t.cfg
+	if cfg.hopFrom > 0 && cfg.hopTo >= cfg.hopFrom {
+		if h, _, err := net.SplitHostPort(server); err == nil {
+			port := cfg.hopFrom + mrand.IntN(cfg.hopTo-cfg.hopFrom+1)
+			server = net.JoinHostPort(h, strconv.Itoa(port))
+		}
+	}
 	if cfg.dialJitter > 0 {
 		time.Sleep(time.Duration(mrand.IntN(cfg.dialJitter)) * time.Millisecond)
 	}
@@ -69,8 +76,14 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		}
 		return sess, nil
 	}
+	network := "tcp"
+	if cfg.family == "4" {
+		network = "tcp4"
+	} else if cfg.family == "6" {
+		network = "tcp6"
+	}
 	d := &net.Dialer{Timeout: 10 * time.Second}
-	raw, err := d.Dial("tcp", server)
+	raw, err := d.Dial(network, server)
 	if err != nil {
 		return nil, err
 	}
@@ -95,7 +108,11 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 			a.AlpnProtocols = protos
 		}
 	}
-	uc := utls.UClient(raw, &utls.Config{
+	var hs net.Conn = raw
+	if cfg.sniSplit > 0 {
+		hs = &sniSplitConn{Conn: raw, splitAt: cfg.sniSplit, disorder: cfg.sniDisord, delay: cfg.sniDelay}
+	}
+	uc := utls.UClient(hs, &utls.Config{
 		ServerName:            sni,
 		NextProtos:            protos,
 		InsecureSkipVerify:    !cfg.cdn,

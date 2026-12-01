@@ -2,6 +2,8 @@ package main
 
 import (
 	"errors"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -67,6 +69,19 @@ func pickEndpoint(eps []string, hp map[string]*health, now time.Time) string {
 		}
 	}
 	return eps[int(now.UnixNano())%len(eps)]
+}
+
+func parsePortRange(s string) (int, int, bool) {
+	lo, hi, ok := strings.Cut(s, "-")
+	if !ok {
+		return 0, 0, false
+	}
+	a, err1 := strconv.Atoi(strings.TrimSpace(lo))
+	b, err2 := strconv.Atoi(strings.TrimSpace(hi))
+	if err1 != nil || err2 != nil || a < 1 || b > 65535 || a > b {
+		return 0, 0, false
+	}
+	return a, b, true
 }
 
 func backoff(fail int) time.Duration {

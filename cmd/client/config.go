@@ -2,6 +2,7 @@ package main
 
 import (
 	"strings"
+	"time"
 )
 
 type config struct {
@@ -34,6 +35,12 @@ type config struct {
 	upRate     int
 	noReuse    bool
 	rateMod    bool
+	sniSplit   int
+	sniDisord  bool
+	sniDelay   time.Duration
+	hopFrom    int
+	hopTo      int
+	family     string
 }
 
 func splitList(raw string) []string {
