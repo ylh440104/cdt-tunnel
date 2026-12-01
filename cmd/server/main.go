@@ -63,6 +63,7 @@ func main() {
 	jitter := flag.Int("jitter", 0, "")
 	profile := flag.String("profile", "video", "")
 	rate := flag.Int("rate", 0, "")
+	rateMod := flag.Bool("rate-modulate", true, "vary the shaping rate over time")
 	plain := flag.Bool("plain", false, "")
 	relay := flag.String("relay", "", "")
 	relaySecret := flag.String("relay-secret", "", "")
@@ -115,7 +116,7 @@ func main() {
 		*mask = cdt.DeriveWSPath(sec)
 	}
 	allow := splitCSV(*sniAllow)
-	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate}
+	sh := &cdt.Shaper{PadMin: *padMin, PadMax: *padMax, JitterMs: *jitter, Profile: *profile, Rate: *rate, Modulate: *rateMod}
 	page := cdt.NewCamo(*camo, sec)
 
 	handler := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

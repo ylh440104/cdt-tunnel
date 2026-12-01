@@ -30,7 +30,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		if uerr != nil {
 			return nil, uerr
 		}
-		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
+		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate, Modulate: cfg.rateMod}, []byte(cfg.secret), true)
 		if serr != nil {
 			return nil, serr
 		}
@@ -57,7 +57,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		if qerr != nil {
 			return nil, qerr
 		}
-		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate}, []byte(cfg.secret), true)
+		sess, serr := cdt.NewSession(c, &cdt.Shaper{PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter, Profile: cfg.profile, Rate: cfg.rate, Modulate: cfg.rateMod}, []byte(cfg.secret), true)
 		if serr != nil {
 			return nil, serr
 		}
@@ -148,6 +148,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		JitterMs: cfg.jitter,
 		Profile:  cfg.profile,
 		Rate:     cfg.rate,
+		Modulate: cfg.rateMod,
 	}, []byte(cfg.secret), true)
 	if err != nil {
 		return nil, err

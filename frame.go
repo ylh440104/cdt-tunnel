@@ -101,12 +101,27 @@ type Shaper struct {
 	JitterMs int
 	Profile  string
 	Rate     int
+	Modulate bool
 
-	once   sync.Once
-	sizes  []sizeClass
-	mu     sync.Mutex
-	tokens float64
-	last   time.Time
+	once    sync.Once
+	sizes   []sizeClass
+	mu      sync.Mutex
+	tokens  float64
+	last    time.Time
+	rateNow float64
+	nextAdj time.Time
+}
+
+func (s *Shaper) curRate(now time.Time) float64 {
+	base := float64(s.Rate)
+	if !s.Modulate || base <= 0 {
+		return base
+	}
+	if s.rateNow == 0 || now.After(s.nextAdj) {
+		s.rateNow = base * (0.5 + mrand.Float64()*0.5)
+		s.nextAdj = now.Add(time.Duration(2+mrand.IntN(16)) * time.Second)
+	}
+	return s.rateNow
 }
 
 func (s *Shaper) setup() {
@@ -134,11 +149,12 @@ func (s *Shaper) Wait(n int) {
 	}
 	s.mu.Lock()
 	now := time.Now()
-	capacity := float64(s.Rate) / 10
+	rate := s.curRate(now)
+	capacity := rate / 10
 	if s.last.IsZero() {
 		s.tokens = capacity
 	} else {
-		s.tokens += now.Sub(s.last).Seconds() * float64(s.Rate)
+		s.tokens += now.Sub(s.last).Seconds() * rate
 	}
 	if s.tokens > capacity {
 		s.tokens = capacity
@@ -147,8 +163,8 @@ func (s *Shaper) Wait(n int) {
 	s.tokens -= float64(n)
 	need := -s.tokens
 	s.mu.Unlock()
-	if need > 0 {
-		time.Sleep(time.Duration(need / float64(s.Rate) * float64(time.Second)))
+	if need > 0 && rate > 0 {
+		time.Sleep(time.Duration(need / rate * float64(time.Second)))
 	}
 }
 

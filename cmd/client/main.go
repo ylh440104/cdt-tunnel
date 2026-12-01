@@ -51,6 +51,7 @@ func main() {
 	upProfile := flag.String("up-profile", "chat", "")
 	upRate := flag.Int("up-rate", 500000, "")
 	upTransport := flag.String("up-transport", "ws", "")
+	rateMod := flag.Bool("rate-modulate", true, "vary the shaping rate over time instead of a flat line")
 	noReuse := flag.Bool("no-reuse", false, "open a fresh tunnel session per proxied connection")
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
@@ -153,6 +154,7 @@ func main() {
 		upProfile:  *upProfile,
 		upRate:     *upRate,
 		noReuse:    *noReuse,
+		rateMod:    *rateMod,
 		upTrans:    *upTransport,
 	}
 
