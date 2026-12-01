@@ -31,6 +31,8 @@ func main() {
 	sniLimit := flag.Int("sni-limit", 60, "maximum online candidates")
 	sniTimeout := flag.Duration("sni-timeout", 75*time.Second, "total online discovery timeout")
 	secretOldFile := flag.String("secret-old-file", "", "comma separated old secrets still accepted during rotation")
+	rotatePeriod := flag.Duration("rotate-period", 0, "derive a new key every period from the master secret (0 disables)")
+	rotateWindow := flag.Int("rotate-window", 1, "neighbouring rotation rounds also accepted, to absorb clock skew")
 	genSecret := flag.Bool("gen-secret", false, "print a fresh random secret and exit")
 	echConfig := flag.String("ech-config", "", "base64 ECHConfigList from the server; hides the real SNI")
 	diagMode := flag.Bool("diagnose", false, "probe local, domestic, outside and server reachability, then classify")
@@ -166,7 +168,16 @@ func main() {
 			secKeys = append(secKeys, []byte(k))
 		}
 	}
-	secSet, serr := cdt.NewSecretSet(secKeys...)
+	var secSet *cdt.SecretSet
+	var serr error
+	if *rotatePeriod > 0 {
+		secSet, serr = cdt.RotatingSecrets([]byte(*secret), *rotatePeriod, *rotateWindow)
+		if serr == nil {
+			log.Printf("cdt: automatic key rotation every %s (round %d)", *rotatePeriod, secSet.Round())
+		}
+	} else {
+		secSet, serr = cdt.NewSecretSet(secKeys...)
+	}
 	if serr != nil {
 		log.Fatalf("cdt: %v", serr)
 	}

@@ -81,6 +81,8 @@ func main() {
 	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
 	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
 	secretOldFile := flag.String("secret-old-file", "", "comma separated secrets still accepted during rotation")
+	rotatePeriod := flag.Duration("rotate-period", 0, "derive a new key every period from the master secret (0 disables)")
+	rotateWindow := flag.Int("rotate-window", 1, "neighbouring rotation rounds also accepted, to absorb clock skew")
 	fronted := flag.Bool("fronted", false, "")
 	maxPerIP := flag.Int("max-conn-per-ip", 16, "")
 	handshakeMs := flag.Int("handshake-ms", 2500, "")
@@ -140,15 +142,29 @@ func main() {
 			secKeys = append(secKeys, []byte(k))
 		}
 	}
-	secSet, serr := cdt.NewSecretSet(secKeys...)
+	var secSet *cdt.SecretSet
+	var serr error
+	if *rotatePeriod > 0 {
+		secSet, serr = cdt.RotatingSecrets([]byte(*secret), *rotatePeriod, *rotateWindow)
+		if serr == nil {
+			log.Printf("cdt: automatic key rotation every %s (round %d, window %d)", *rotatePeriod, secSet.Round(), *rotateWindow)
+			if *secretOldFile != "" {
+				log.Printf("cdt: -secret-old-file is ignored while rotation is enabled")
+			}
+		}
+	} else {
+		secSet, serr = cdt.NewSecretSet(secKeys...)
+	}
 	if serr != nil {
 		log.Fatalf("cdt: %v", serr)
 	}
-	if secSet.Len() > 1 {
+	if secSet.Len() > 1 && *rotatePeriod <= 0 {
 		log.Printf("cdt: %d secrets accepted (rotation window open)", secSet.Len())
 	}
 	sec := secSet
-	secKey, _ := secSet.Current()
+	// Path/ALPN/camo derivation must use the master, not a rotating round key,
+	// otherwise the two ends derive different paths every round.
+	secKey := []byte(*secret)
 	if *flv == "" {
 		*flv = cdt.DeriveFLVPath(secKey)
 	}

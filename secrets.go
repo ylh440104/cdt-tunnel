@@ -26,8 +26,9 @@ func SecretID(secret []byte) [SecretIDLen]byte {
 // Rotation works with zero downtime: the server accepts both while clients move
 // to the new secret, then the old entry is dropped.
 type SecretSet struct {
-	keys [][]byte
-	ids  [][SecretIDLen]byte
+	keys   [][]byte
+	ids    [][SecretIDLen]byte
+	rotate *rotation
 }
 
 // NewSecretSet builds a set from secrets in priority order (newest first).
@@ -55,12 +56,26 @@ func (s *SecretSet) Len() int {
 	if s == nil {
 		return 0
 	}
+	if s.rotate != nil {
+		keys, _, _ := s.rotate.snapshot(s.rotate.now())
+		return len(keys)
+	}
 	return len(s.keys)
 }
 
 // Current returns the newest secret and its id.
 func (s *SecretSet) Current() ([]byte, [SecretIDLen]byte) {
-	if s == nil || len(s.keys) == 0 {
+	if s == nil {
+		return nil, [SecretIDLen]byte{}
+	}
+	if s.rotate != nil {
+		keys, ids, cur := s.rotate.snapshot(s.rotate.now())
+		if len(keys) == 0 {
+			return nil, [SecretIDLen]byte{}
+		}
+		return keys[cur], ids[cur]
+	}
+	if len(s.keys) == 0 {
 		return nil, [SecretIDLen]byte{}
 	}
 	return s.keys[0], s.ids[0]
@@ -69,6 +84,15 @@ func (s *SecretSet) Current() ([]byte, [SecretIDLen]byte) {
 // Lookup resolves an id to its secret.
 func (s *SecretSet) Lookup(id [SecretIDLen]byte) ([]byte, bool) {
 	if s == nil {
+		return nil, false
+	}
+	if s.rotate != nil {
+		keys, ids, _ := s.rotate.snapshot(s.rotate.now())
+		for i := range ids {
+			if ids[i] == id {
+				return keys[i], true
+			}
+		}
 		return nil, false
 	}
 	for i := range s.ids {
@@ -83,6 +107,10 @@ func (s *SecretSet) Lookup(id [SecretIDLen]byte) ([]byte, bool) {
 func (s *SecretSet) Keys() [][]byte {
 	if s == nil {
 		return nil
+	}
+	if s.rotate != nil {
+		keys, _, _ := s.rotate.snapshot(s.rotate.now())
+		return keys
 	}
 	return s.keys
 }
