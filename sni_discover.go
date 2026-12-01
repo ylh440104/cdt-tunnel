@@ -42,6 +42,7 @@ type SNIDiscoveryOptions struct {
 	Refresh     bool
 	Seed        []string
 	SkipOnline  bool
+	HostIP      string
 }
 
 type SNIDiscoveryResult struct {
@@ -55,6 +56,7 @@ type SNIDiscoveryResult struct {
 	FromCache  bool      `json:"from_cache"`
 	SeedUsed   int       `json:"seed_used"`
 	OnlineUsed bool      `json:"online_used"`
+	LocalUsed  int       `json:"local_used"`
 }
 
 func normalizeDiscoveryOptions(opts SNIDiscoveryOptions) (SNIDiscoveryOptions, error) {
@@ -191,6 +193,23 @@ func fetchSNIRanks(ctx context.Context, source string) (map[string]int, error) {
 
 // interleaveSNI alternates two candidate lists so neither source can starve
 // the other when the overall limit is smaller than both lists combined.
+func excludeSNI(all, drop []string) []string {
+	if len(drop) == 0 {
+		return all
+	}
+	skip := make(map[string]bool, len(drop))
+	for _, d := range drop {
+		skip[d] = true
+	}
+	out := make([]string, 0, len(all))
+	for _, d := range all {
+		if !skip[d] {
+			out = append(out, d)
+		}
+	}
+	return out
+}
+
 func interleaveSNI(a, b []string) []string {
 	seen := make(map[string]bool, len(a)+len(b))
 	out := make([]string, 0, len(a)+len(b))
@@ -349,13 +368,23 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 			online = intersectSNIRanks(ranks[0], ranks[1], opts.Limit)
 		}
 	}
-	candidates := interleaveSNI(online, MergeSNI(opts.Seed))
+	var local []string
+	if opts.HostIP != "" {
+		budget := 25 * time.Second
+		if opts.ProbeBudget > 0 && opts.ProbeBudget < budget {
+			budget = opts.ProbeBudget
+		}
+		localCtx, localCancel := context.WithTimeout(ctx, budget)
+		local = DiscoverLocalSNI(localCtx, opts.HostIP, opts.ALPN, opts.Concurrency)
+		localCancel()
+	}
+	candidates := LocalSNIPriority(local, MergeSNI(opts.Seed), online, opts.Limit)
 	if len(candidates) == 0 {
-		return nil, errors.New("no SNI candidates from seed or online sources")
+		return nil, errors.New("no SNI candidates from local, seed or online sources")
 	}
-	if opts.Limit > 0 && len(candidates) > opts.Limit {
-		candidates = candidates[:opts.Limit]
-	}
+	// local entries are already verified against this host; do not re-probe them
+	verifiedLocal := MergeSNI(local)
+	candidates = excludeSNI(candidates, verifiedLocal)
 	budget := opts.ProbeBudget
 	if budget <= 0 {
 		budget = time.Duration(len(candidates)) * 800 * time.Millisecond
@@ -372,6 +401,7 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
 	}
+	domains = MergeSNI(verifiedLocal, domains)
 	if len(domains) == 0 {
 		return nil, errors.New("no SNI candidates passed certificate and protocol validation")
 	}
@@ -385,6 +415,7 @@ func discoverSNIPoolWith(ctx context.Context, opts SNIDiscoveryOptions, fetch fu
 		FetchedAt:  time.Now().In(time.FixedZone("Asia/Shanghai", 8*3600)),
 		SeedUsed:   len(opts.Seed),
 		OnlineUsed: len(online) > 0,
+		LocalUsed:  len(verifiedLocal),
 	}
 	if err := saveDiscoveryCache(opts, result); err != nil {
 		return nil, fmt.Errorf("save SNI cache: %w", err)

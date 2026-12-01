@@ -73,6 +73,19 @@ func main() {
 	discover := func() (*cdt.SNIDiscoveryResult, error) {
 		ctx, cancel := context.WithTimeout(context.Background(), *sniTimeout)
 		defer cancel()
+		hostIP := ""
+		for _, ep := range splitList(*server) {
+			if h, _, err := net.SplitHostPort(ep); err == nil {
+				if net.ParseIP(h) != nil {
+					hostIP = h
+					break
+				}
+				if addrs, lerr := net.LookupIP(h); lerr == nil && len(addrs) > 0 {
+					hostIP = addrs[0].String()
+					break
+				}
+			}
+		}
 		seed := cdt.BuiltinSNISeed
 		if *sniSeedOff {
 			seed = nil
@@ -81,7 +94,7 @@ func main() {
 		return cdt.DiscoverSNIPool(ctx, cdt.SNIDiscoveryOptions{
 			Source: *sniSource, CheckSource: *sniCheckSource, ALPN: probeALPN,
 			Limit: *sniLimit, CacheDir: *sniCache, Refresh: *sniRefresh,
-			Seed: seed, SkipOnline: *sniNoOnline,
+			Seed: seed, SkipOnline: *sniNoOnline, HostIP: hostIP,
 		})
 	}
 	if *sniList {
@@ -126,7 +139,7 @@ func main() {
 		} else {
 			*sni = cdt.PickSNI(*secret, probeALPN, result.Domains)
 		}
-		log.Printf("cdt: SNI candidates=%d seed=%d online=%t verified=%d cached=%t selected=%s", result.Candidates, result.SeedUsed, result.OnlineUsed, len(result.Domains), result.FromCache, *sni)
+		log.Printf("cdt: SNI candidates=%d local=%d seed=%d online=%t verified=%d cached=%t selected=%s", result.Candidates, result.LocalUsed, result.SeedUsed, result.OnlineUsed, len(result.Domains), result.FromCache, *sni)
 		log.Println("cdt: candidate validation does not verify this server's certificate or SNI allowlist")
 	}
 	if *path == "" {
