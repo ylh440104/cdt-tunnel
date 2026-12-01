@@ -124,6 +124,9 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		InsecureSkipVerify:    !cfg.cdn,
 		VerifyPeerCertificate: verifyHook(cfg),
 	}
+	// Keep a session cache so repeat handshakes resume in one round trip, the
+	// way a browser does after its first visit.
+	ucfg.ClientSessionCache = utls.NewLRUClientSessionCache(8)
 	if cfg.echConfig != "" {
 		list, derr := base64.StdEncoding.DecodeString(cfg.echConfig)
 		if derr != nil {

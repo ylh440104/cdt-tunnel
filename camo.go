@@ -1,18 +1,23 @@
 package cdt
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
 	"strconv"
 	"strings"
+	"time"
 )
 
 type Camo struct {
-	up    *httputil.ReverseProxy
-	page  []byte
-	panel []byte
-	api   string
+	up      *httputil.ReverseProxy
+	page    []byte
+	panel   []byte
+	api     string
+	etag    string
+	lastMod string
 }
 
 func NewCamo(upstream string, secret []byte) *Camo {
@@ -24,6 +29,9 @@ func NewCamo(upstream string, secret []byte) *Camo {
 	}
 	c.page = []byte(DeriveCamoPage(secret))
 	c.panel = []byte(DerivePanelPage(secret))
+	sum := sha256.Sum256(c.page)
+	c.etag = "\"" + hex.EncodeToString(sum[:8]) + "\""
+	c.lastMod = time.Unix(1700000000, 0).UTC().Format(http.TimeFormat)
 	return c
 }
 
@@ -62,10 +70,20 @@ func (c *Camo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Cache-Control", "max-age=300")
+		h.Set("Last-Modified", c.lastMod)
+		h.Set("ETag", c.etag)
+		h.Set("Accept-Ranges", "bytes")
 		h.Set("Content-Length", strconv.Itoa(len(body)))
+		if r.Header.Get("If-None-Match") == c.etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
 		w.Write(body)
 	case "/favicon.ico":
-		w.WriteHeader(http.StatusNoContent)
+		h.Set("Content-Type", "image/png")
+		h.Set("Cache-Control", "public, max-age=604800")
+		h.Set("ETag", c.etag)
+		w.Write(faviconPNG)
 	case "/robots.txt":
 		h.Set("Content-Type", "text/plain")
 		w.Write([]byte("User-agent: *\nDisallow: " + c.api + "/\n"))
