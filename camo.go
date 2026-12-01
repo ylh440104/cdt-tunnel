@@ -9,9 +9,10 @@ import (
 )
 
 type Camo struct {
-	up   *httputil.ReverseProxy
-	page []byte
-	api  string
+	up    *httputil.ReverseProxy
+	page  []byte
+	panel []byte
+	api   string
 }
 
 func NewCamo(upstream string, secret []byte) *Camo {
@@ -22,6 +23,7 @@ func NewCamo(upstream string, secret []byte) *Camo {
 		}
 	}
 	c.page = []byte(DeriveCamoPage(secret))
+	c.panel = []byte(DerivePanelPage(secret))
 	return c
 }
 
@@ -52,10 +54,16 @@ func (c *Camo) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	switch r.URL.Path {
 	case "/", "/index.html":
+		// An IP-derived hostname never belongs to a company homepage, so those
+		// visitors get the plain service panel instead.
+		body := c.page
+		if isIPEncodedHost(r.Host) {
+			body = c.panel
+		}
 		h.Set("Content-Type", "text/html; charset=utf-8")
 		h.Set("Cache-Control", "max-age=300")
-		h.Set("Content-Length", strconv.Itoa(len(c.page)))
-		w.Write(c.page)
+		h.Set("Content-Length", strconv.Itoa(len(body)))
+		w.Write(body)
 	case "/favicon.ico":
 		w.WriteHeader(http.StatusNoContent)
 	case "/robots.txt":
