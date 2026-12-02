@@ -386,9 +386,11 @@ func buildServerHello(sid, srvPub []byte, ciphers []uint16) []byte {
 	body = append(body, byte(cs>>8), byte(cs&0xff))
 	body = append(body, 0)
 	var exts []byte
+	// OpenSSL 3.x and nginx emit supported_versions before key_share in
+	// ServerHello. The order is visible in the TLS 1.3 plaintext handshake.
+	exts = append(exts, 0, 43, 0, 2, 3, 4)
 	exts = append(exts, 0, 51, 0, 36, 0, 29, 0, 32)
 	exts = append(exts, srvPub...)
-	exts = append(exts, 0, 43, 0, 2, 3, 4)
 	body = append(body, byte(len(exts)>>8), byte(len(exts)))
 	body = append(body, exts...)
 	var sh []byte

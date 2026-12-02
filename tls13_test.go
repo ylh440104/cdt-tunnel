@@ -35,26 +35,37 @@ func testCert(t *testing.T) tls.Certificate {
 
 func parseServerHello(t *testing.T, b []byte) (uint16, []byte, [][2]int) {
 	t.Helper()
-	if b[0] != tlsHsServerHello {
-		t.Fatalf("not a ServerHello: %x", b[0])
+	if len(b) < 4 || b[0] != tlsHsServerHello {
+		t.Fatalf("not a ServerHello")
+	}
+	if len(b) < 39 {
+		t.Fatalf("short ServerHello: %d", len(b))
 	}
 	if b[4] != 3 || b[5] != 3 {
 		t.Fatalf("legacy version must be 0303, got %x", b[4:6])
 	}
 	sidLen := int(b[38])
-	sid := b[39 : 39+sidLen]
 	p := 39 + sidLen
+	if p+5 > len(b) {
+		t.Fatalf("short cipher section")
+	}
+	sid := b[39:p]
 	cipher := uint16(b[p])<<8 | uint16(b[p+1])
 	if b[p+2] != 0 {
 		t.Fatalf("compression must be 0, got %d", b[p+2])
 	}
 	extLen := int(b[p+3])<<8 | int(b[p+4])
-	exts := b[p+5 : p+5+extLen]
+	if p+5+extLen > len(b) {
+		t.Fatalf("bad extensions length")
+	}
+	q := b[p+5 : p+5+extLen]
 	var out [][2]int
-	q := exts
 	for len(q) >= 4 {
 		typ := int(q[0])<<8 | int(q[1])
 		ln := int(q[2])<<8 | int(q[3])
+		if 4+ln > len(q) {
+			t.Fatalf("bad extension length")
+		}
 		out = append(out, [2]int{typ, ln})
 		q = q[4+ln:]
 	}
@@ -65,9 +76,8 @@ func TestBuildServerHelloShape(t *testing.T) {
 	sid := bytes.Repeat([]byte{0x5a}, 32)
 	b := buildServerHello(sid, bytes.Repeat([]byte{0x11}, 32), []uint16{tls13AES256, tls13AES128})
 	cipher, gotSID, exts := parseServerHello(t, b)
-
 	if cipher != tls13AES256 {
-		t.Fatalf("cipher must be aes128 (record layer only implements sha256 suite), got 0x%04x", cipher)
+		t.Fatalf("expected aes256 suite, got 0x%04x", cipher)
 	}
 	if !bytes.Equal(gotSID, sid) {
 		t.Fatal("session id must be echoed verbatim")
@@ -75,17 +85,11 @@ func TestBuildServerHelloShape(t *testing.T) {
 	if len(exts) != 2 {
 		t.Fatalf("want 2 extensions, got %d", len(exts))
 	}
-	if exts[0][0] != 51 {
-		t.Fatalf("first extension must be key_share(51), got %d", exts[0][0])
+	if exts[0] != [2]int{43, 2} {
+		t.Fatalf("first extension must be supported_versions(43, len 2), got %v", exts[0])
 	}
-	if exts[0][1] != 36 {
-		t.Fatalf("key_share length must be 36, got %d", exts[0][1])
-	}
-	if exts[1][0] != 43 {
-		t.Fatalf("second extension must be supported_versions(43), got %d", exts[1][0])
-	}
-	if exts[1][1] != 2 {
-		t.Fatalf("supported_versions length must be 2, got %d", exts[1][1])
+	if exts[1] != [2]int{51, 36} {
+		t.Fatalf("second extension must be key_share(51, len 36), got %v", exts[1])
 	}
 }
 
@@ -98,7 +102,7 @@ func TestBuildServerHelloEmptySession(t *testing.T) {
 	if len(sid) != 0 {
 		t.Fatalf("empty session id must be echoed as empty, got %d bytes", len(sid))
 	}
-	if len(exts) != 2 || exts[0][0] != 51 {
+	if len(exts) != 2 || exts[0] != [2]int{43, 2} || exts[1] != [2]int{51, 36} {
 		t.Fatalf("extensions wrong: %v", exts)
 	}
 }
@@ -108,7 +112,6 @@ func TestHandshakeWithGoClient(t *testing.T) {
 	c1, c2 := net.Pipe()
 	defer c1.Close()
 	defer c2.Close()
-
 	errCh := make(chan error, 1)
 	go func() {
 		head, err := ReadHello(c1)
@@ -136,31 +139,25 @@ func TestHandshakeWithGoClient(t *testing.T) {
 		}
 		errCh <- nil
 	}()
-
-	cli := tls.Client(c2, &tls.Config{
-		ServerName:         "cdt-test",
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2"},
-		MinVersion:         tls.VersionTLS13,
-	})
+	cli := tls.Client(c2, &tls.Config{ServerName: "cdt-test", InsecureSkipVerify: true, NextProtos: []string{"h2"}, MinVersion: tls.VersionTLS13})
 	cli.SetDeadline(time.Now().Add(15 * time.Second))
 	if err := cli.Handshake(); err != nil {
-		t.Fatalf("go client handshake against our server failed: %v", err)
+		t.Fatalf("go client handshake failed: %v", err)
 	}
-	if got := cli.ConnectionState().NegotiatedProtocol; got != "h2" {
-		t.Fatalf("alpn = %q, want h2", got)
+	if cli.ConnectionState().NegotiatedProtocol != "h2" {
+		t.Fatalf("ALPN = %q", cli.ConnectionState().NegotiatedProtocol)
 	}
 	if _, err := cli.Write([]byte("ping")); err != nil {
 		t.Fatal(err)
 	}
 	buf := make([]byte, 4)
 	if _, err := io.ReadFull(cli, buf); err != nil {
-		t.Fatalf("read after handshake: %v", err)
+		t.Fatalf("read pong: %v", err)
 	}
 	if string(buf) != "pong" {
 		t.Fatalf("got %q", buf)
 	}
 	if err := <-errCh; err != nil {
-		t.Fatalf("server side: %v", err)
+		t.Fatalf("server error: %v", err)
 	}
 }
