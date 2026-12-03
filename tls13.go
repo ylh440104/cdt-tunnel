@@ -357,14 +357,18 @@ type suite struct {
 }
 
 func pickSuite(ciphers []uint16) suite {
-	for _, c := range ciphers {
-		if c == uint16(tls13AES256) {
-			return suite{cipher: uint16(tls13AES256), hash: sha512.New384, keyLen: 32}
-		}
-	}
-	for _, c := range ciphers {
-		if c == uint16(tls13AES128) {
-			return suite{cipher: uint16(tls13AES128), hash: sha256.New, keyLen: 16}
+	// Follow the server preference a stock nginx/OpenSSL deploys: AES-128-GCM
+	// comes first, AES-256-GCM second. Picking 256 by default here made the
+	// ServerHello stand out from the profile it is meant to look like.
+	for _, want := range []uint16{uint16(tls13AES128), uint16(tls13AES256)} {
+		for _, c := range ciphers {
+			if c != want {
+				continue
+			}
+			if want == uint16(tls13AES128) {
+				return suite{cipher: want, hash: sha256.New, keyLen: 16}
+			}
+			return suite{cipher: want, hash: sha512.New384, keyLen: 32}
 		}
 	}
 	return suite{cipher: uint16(tls13AES128), hash: sha256.New, keyLen: 16}

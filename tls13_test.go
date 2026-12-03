@@ -76,8 +76,8 @@ func TestBuildServerHelloShape(t *testing.T) {
 	sid := bytes.Repeat([]byte{0x5a}, 32)
 	b := buildServerHello(sid, bytes.Repeat([]byte{0x11}, 32), []uint16{tls13AES256, tls13AES128})
 	cipher, gotSID, exts := parseServerHello(t, b)
-	if cipher != tls13AES256 {
-		t.Fatalf("expected aes256 suite, got 0x%04x", cipher)
+	if cipher != tls13AES128 {
+		t.Fatalf("expected aes128 suite, got 0x%04x", cipher)
 	}
 	if !bytes.Equal(gotSID, sid) {
 		t.Fatal("session id must be echoed verbatim")
