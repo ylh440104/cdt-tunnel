@@ -646,9 +646,17 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 	cumDel := 0
 	var sample time.Duration
 	hasSample := false
+	// Sample the round trip from the highest acknowledged sequence, not from an
+	// arbitrary entry: ranging over the map yields random order, and during heavy
+	// loss the window holds segments that were first sent long ago. Taking one of
+	// those inflates srtt into the seconds and makes every retransmission timer
+	// useless. The newest acknowledged sequence is also the closest in time to
+	// the packet that triggered this ack.
+	var newest uint32
 	for seq := range u.waiting {
 		if seq <= ack {
-			if sg := u.waiting[seq]; sg != nil && sg.tries == 0 && !hasSample {
+			if sg := u.waiting[seq]; sg != nil && sg.tries == 0 && (!hasSample || seq > newest) {
+				newest = seq
 				sample = time.Since(sg.first)
 				hasSample = true
 			}
