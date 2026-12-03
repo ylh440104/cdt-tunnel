@@ -62,7 +62,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		} else if qsni == "" {
 			qsni = host
 		}
-		c, qerr := cdt.DialQUIC(server, qsni, cdt.DeriveALPN([]byte(cfg.secret)), loadPin(cfg.pin, cfg.tofu).verify)
+		c, qerr := cdt.DialQUIC(server, qsni, cdt.ALPNH3, loadPin(cfg.pin, cfg.tofu).verify)
 		if qerr != nil {
 			return nil, qerr
 		}

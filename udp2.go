@@ -196,7 +196,7 @@ func (l *u2Listener) Accept() (Conn, error) {
 func (l *u2Listener) Close() error { return l.c.Close() }
 
 func (l *u2Listener) loop() {
-	buf := make([]byte, u2Seg+u2Hdr+64)
+	buf := make([]byte, u2Seg+u2Hdr+rtpHeaderLen+8)
 	conns := map[uint32]*u2conn{}
 	for {
 		n, addr, err := l.c.ReadFromUDP(buf)
@@ -204,61 +204,74 @@ func (l *u2Listener) loop() {
 			time.Sleep(2 * time.Millisecond)
 			continue
 		}
-		if n < u2Hdr {
+		if n < stunHeaderLen {
 			continue
 		}
-		typ := buf[0]
-		id := binary.BigEndian.Uint32(buf[1:])
-		if typ == u2Hello {
-			if n < 1+4+u2PubLen+u2MacLen {
-				continue
-			}
-			clientPub := append([]byte(nil), buf[5:5+u2PubLen]...)
-			mac := buf[5+u2PubLen : 5+u2PubLen+u2MacLen]
-			if !hmac.Equal(mac, u2mac(l.secret, clientPub, nil)) {
-				continue
-			}
-			if oldc, ok := conns[id]; ok {
-				oldc.once.Do(func() { close(oldc.closed) })
-				delete(conns, id)
-			}
-			curve := ecdh.X25519()
-			priv, gerr := curve.GenerateKey(crand.Reader)
-			if gerr != nil {
-				continue
-			}
-			myPub := priv.PublicKey().Bytes()
-			txk, rxk, kerr := u2deriveKeys(l.secret, priv.Bytes(), clientPub, false)
-			if kerr != nil {
-				continue
-			}
-			nc := &u2conn{
-				c: l.c, remote: addr, id: id,
-				waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
-				sig: make(chan struct{}, 1), closed: make(chan struct{}),
-				rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
-				srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
-				txKey: txk, rxKey: rxk,
-			}
-			conns[id] = nc
-			go nc.pump()
-			go nc.watchStats()
-			select {
-			case l.ch <- nc:
-			default:
-			}
-			ack := make([]byte, 1+4+u2PubLen+u2MacLen)
-			ack[0] = u2HelloAck
-			binary.BigEndian.PutUint32(ack[1:], id)
-			copy(ack[5:], myPub)
-			copy(ack[5+u2PubLen:], u2mac(l.secret, clientPub, myPub))
-			l.c.WriteToUDP(ack, addr)
+		// A WebRTC session on the wire starts with a STUN connectivity check and
+		// then carries media as RTP. Try the handshake shape first.
+		if hs, msgType, txid, ok := stunUnwrap(buf[:n]); ok && msgType == stunBindingRequest {
+			l.handleHello(hs, txid, addr, conns)
 			continue
 		}
-		if nc, ok := conns[id]; ok {
-			nc.feed(typ, buf[:n])
+		pkt, _, ssrc, ok := rtpUnwrap(buf[:n])
+		if !ok || len(pkt) < u2Hdr {
+			continue
+		}
+		if nc, ok := conns[ssrc]; ok {
+			nc.feed(pkt[0], pkt)
 		}
 	}
+}
+
+// handleHello answers a STUN connectivity check that carries a valid CDT
+// handshake. Anything else is left unanswered, which is what an ICE agent does
+// with a check it cannot verify.
+func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr, conns map[uint32]*u2conn) {
+	if len(hs) < 4+u2PubLen+u2MacLen {
+		return
+	}
+	id := binary.BigEndian.Uint32(hs[0:])
+	clientPub := append([]byte(nil), hs[4:4+u2PubLen]...)
+	mac := hs[4+u2PubLen : 4+u2PubLen+u2MacLen]
+	if !hmac.Equal(mac, u2mac(l.secret, clientPub, nil)) {
+		return
+	}
+	if oldc, ok := conns[id]; ok {
+		oldc.once.Do(func() { close(oldc.closed) })
+		delete(conns, id)
+	}
+	curve := ecdh.X25519()
+	priv, gerr := curve.GenerateKey(crand.Reader)
+	if gerr != nil {
+		return
+	}
+	txk, rxk, kerr := u2deriveKeys(l.secret, priv.Bytes(), clientPub, false)
+	if kerr != nil {
+		return
+	}
+	nc := &u2conn{
+		c: l.c, remote: addr, id: id,
+		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
+		sig: make(chan struct{}, 1), closed: make(chan struct{}),
+		rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
+		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
+		txKey: txk, rxKey: rxk,
+	}
+	conns[id] = nc
+	go nc.pump()
+	go nc.watchStats()
+	select {
+	case l.ch <- nc:
+	default:
+	}
+
+	reply := make([]byte, 4+u2PubLen+u2MacLen)
+	binary.BigEndian.PutUint32(reply[0:], id)
+	copy(reply[4:], priv.PublicKey().Bytes())
+	copy(reply[4+u2PubLen:], u2mac(l.secret, clientPub, priv.PublicKey().Bytes()))
+	out := make([]byte, stunHeaderLen+4+len(reply)+8)
+	out = stunWrap(out, reply, stunBindingResponse, txid)
+	l.c.WriteToUDP(out, addr)
 }
 
 func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
@@ -292,30 +305,45 @@ func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
 		return nil, err
 	}
 	myPub := priv.PublicKey().Bytes()
-	hello := make([]byte, 1+4+u2PubLen+u2MacLen)
-	hello[0] = u2Hello
-	binary.BigEndian.PutUint32(hello[1:], id)
-	copy(hello[5:], myPub)
-	copy(hello[5+u2PubLen:], u2mac([]byte(secret), myPub, nil))
+	hs := make([]byte, 4+u2PubLen+u2MacLen)
+	binary.BigEndian.PutUint32(hs[0:], id)
+	copy(hs[4:], myPub)
+	copy(hs[4+u2PubLen:], u2mac([]byte(secret), myPub, nil))
+
+	var txid [12]byte
+	if _, rerr := crand.Read(txid[:]); rerr != nil {
+		c.Close()
+		return nil, rerr
+	}
+	hello := make([]byte, stunHeaderLen+4+len(hs)+8)
+	hello = stunWrap(hello, hs, stunBindingRequest, txid)
+
 	var peerPub []byte
 	for i := 0; i < 10; i++ {
 		c.Write(hello)
 		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		b := make([]byte, 256)
-		n, err := c.Read(b)
-		if err == nil && n >= 1+4+u2PubLen+u2MacLen && b[0] == u2HelloAck {
-			got := binary.BigEndian.Uint32(b[1:])
-			if got != id {
-				continue
-			}
-			pp := b[5 : 5+u2PubLen]
-			mac := b[5+u2PubLen : 5+u2PubLen+u2MacLen]
-			if !hmac.Equal(mac, u2mac([]byte(secret), myPub, pp)) {
-				continue
-			}
-			peerPub = append([]byte(nil), pp...)
-			break
+		buf := make([]byte, 512)
+		n, rerr := c.Read(buf)
+		if rerr != nil || n < stunHeaderLen {
+			continue
 		}
+		body, msgType, gotTxid, ok := stunUnwrap(buf[:n])
+		if !ok || msgType != stunBindingResponse || gotTxid != txid {
+			continue
+		}
+		if len(body) < 4+u2PubLen+u2MacLen {
+			continue
+		}
+		if binary.BigEndian.Uint32(body[0:]) != id {
+			continue
+		}
+		pp := body[4 : 4+u2PubLen]
+		mac := body[4+u2PubLen : 4+u2PubLen+u2MacLen]
+		if !hmac.Equal(mac, u2mac([]byte(secret), myPub, pp)) {
+			continue
+		}
+		peerPub = append([]byte(nil), pp...)
+		break
 	}
 	if peerPub == nil {
 		c.Close()
@@ -364,7 +392,7 @@ func (u *u2conn) watchStats() {
 }
 
 func (u *u2conn) pump() {
-	rbuf := make([]byte, u2Seg+u2Hdr+64)
+	rbuf := make([]byte, u2Seg+u2Hdr+rtpHeaderLen+8)
 	if u.own {
 		go func() {
 			for {
@@ -377,9 +405,11 @@ func (u *u2conn) pump() {
 					}
 					return
 				}
-				if n >= u2Hdr {
-					u.feed(rbuf[0], rbuf[:n])
+				pkt, _, _, ok := rtpUnwrap(rbuf[:n])
+				if !ok || len(pkt) < u2Hdr {
+					continue
 				}
+				u.feed(pkt[0], pkt)
 			}
 		}()
 	}
@@ -498,17 +528,23 @@ func (u *u2conn) pump() {
 }
 
 func (u *u2conn) send(b []byte) {
-	if len(b) >= u2Hdr && b[0] != u2Hello && b[0] != u2HelloAck {
-		u.sealHdr(b)
-	}
-	if u2statsOn && len(b) > 0 && b[0] == u2Data {
-		atomic.AddInt64(&u.txSeg, 1)
-	}
-	if u.own {
-		u.c.Write(b)
+	if len(b) < u2Hdr {
 		return
 	}
-	u.c.WriteToUDP(b, u.remote)
+	if u2statsOn && b[0] == u2Data {
+		atomic.AddInt64(&u.txSeg, 1)
+	}
+	u.sealHdr(b)
+	// Media frames leave the host shaped as RTP so the stream looks like the
+	// video leg of a WebRTC call rather than a private protocol.
+	seq := binary.BigEndian.Uint32(b[5:])
+	frame := make([]byte, rtpHeaderLen+len(b)+4)
+	out := rtpWrap(frame, b, uint16(seq), u.id, rtpTimestamp(seq))
+	if u.own {
+		u.c.Write(out)
+		return
+	}
+	u.c.WriteToUDP(out, u.remote)
 }
 
 func (u *u2conn) rcvAck() uint32 {

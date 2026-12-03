@@ -248,12 +248,11 @@ func main() {
 	}
 
 	if *quicAddr != "" {
-		qalpn := cdt.DeriveALPN(secKey)
-		lq, err := cdt.ListenQUIC(*quicAddr, crt, qalpn)
+		lq, err := cdt.ListenQUIC(*quicAddr, crt, cdt.ALPNH3)
 		if err != nil {
 			log.Fatal(err)
 		}
-		log.Printf("cdt: quic listening on %s alpn=%s", *quicAddr, qalpn)
+		log.Printf("cdt: quic listening on %s alpn=%s", *quicAddr, cdt.ALPNH3)
 		go func() {
 			for {
 				conn, err := cdt.AcceptQUIC(lq)
