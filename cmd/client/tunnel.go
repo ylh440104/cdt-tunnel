@@ -35,7 +35,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.transport == "udp2" {
 		mbps := 50.0
 		_ = cfg.rate
-		c, uerr := cdt.DialUDP2(server, mbps)
+		c, uerr := cdt.DialUDP2(server, cfg.secret, mbps, 0)
 		if uerr != nil {
 			return nil, uerr
 		}

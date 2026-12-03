@@ -11,7 +11,7 @@ func TestUDP2Throughput(t *testing.T) {
 	if os.Getenv("CDT_UDP2") == "" {
 		t.Skip("set CDT_UDP2=1 to run")
 	}
-	l, err := ListenUDP2("127.0.0.1:0", 200)
+	l, err := ListenUDP2("127.0.0.1:0", 200, []byte("u2-test-secret"))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -39,7 +39,7 @@ func TestUDP2Throughput(t *testing.T) {
 		srvErr <- nil
 	}()
 
-	c, err := DialUDP2(l.Addr().String(), 200)
+	c, err := DialUDP2(l.Addr().String(), "u2-test-secret", 200, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

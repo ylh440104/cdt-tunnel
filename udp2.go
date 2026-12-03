@@ -1,6 +1,10 @@
 package cdt
 
 import (
+	"crypto/ecdh"
+	"crypto/hmac"
+	crand "crypto/rand"
+	"crypto/sha256"
 	"encoding/binary"
 	"errors"
 	"fmt"
@@ -11,6 +15,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"golang.org/x/crypto/chacha20"
 )
 
 var u2statsOn = os.Getenv("CDT_U2STATS") != ""
@@ -21,6 +27,8 @@ const (
 	u2Hello    = 3
 	u2HelloAck = 4
 	u2Hdr      = 21
+	u2PubLen   = 32
+	u2MacLen   = 32
 	u2Seg      = 1316
 	u2Win      = 1024
 )
@@ -38,38 +46,113 @@ type u2conn struct {
 	remote *net.UDPAddr
 	id     uint32
 
-	mu      sync.Mutex
-	out     []byte
-	outOff  int
-	waiting map[uint32]*u2seg
-	nextSeq uint32
-	tokens  float64
-	rate    float64
-	maxRate float64
-	srtt    time.Duration
-	rttvar  time.Duration
-	dupAck  uint32
-	lastAck uint32
-	hiSack  uint32
-	acked   int64
-	lost    int64
-	recvSeg int64
+	mu       sync.Mutex
+	out      []byte
+	outOff   int
+	waiting  map[uint32]*u2seg
+	nextSeq  uint32
+	tokens   float64
+	rate     float64
+	maxRate  float64
+	srtt     time.Duration
+	rttvar   time.Duration
+	dupAck   uint32
+	lastAck  uint32
+	hiSack   uint32
+	acked    int64
+	lost     int64
+	recvSeg  int64
+	txSeg    int64
+	ackSeg   int64
+	ackedTot int64
+
+	txKey []byte
+	rxKey []byte
 
 	rcvMu   sync.Mutex
 	rcvNext uint32
 	rbuf    map[uint32][]byte
 
-	own    bool
-	pend   [][]byte
-	pendMu sync.Mutex
-	sig    chan struct{}
-	left   []byte
-	closed chan struct{}
-	once   sync.Once
-	rdl    time.Time
+	own             bool
+	pend            [][]byte
+	pendMu          sync.Mutex
+	sig             chan struct{}
+	u2HandshakeDone bool
+	left            []byte
+	closed          chan struct{}
+	once            sync.Once
+	rdl             time.Time
 }
 
-func u2hdr(b []byte, typ byte, id, seq, ack uint32, bits uint64, n int) {
+// u2nonce derives the per-packet nonce from the plaintext sequence number. The
+// type byte and the ack/sack fields are encrypted, while the connection id and
+// sequence stay clear so the peer can demux and order packets without state.
+func u2nonce(seq uint32) []byte {
+	var n [12]byte
+	binary.BigEndian.PutUint64(n[4:], uint64(seq))
+	return n[:]
+}
+
+// u2crypt applies the header keystream in place. Encryption and decryption are
+// the same operation, so sealing and opening share this function.
+func u2crypt(key, b []byte) {
+	if key == nil || len(b) < u2Hdr {
+		return
+	}
+	stream, err := chacha20.NewUnauthenticatedCipher(key, u2nonce(binary.BigEndian.Uint32(b[5:])))
+	if err != nil {
+		return
+	}
+	stream.XORKeyStream(b[0:1], b[0:1])
+	stream.XORKeyStream(b[9:21], b[9:21])
+}
+
+func (u *u2conn) sealHdr(b []byte) { u2crypt(u.txKey, b) }
+func (u *u2conn) openHdr(b []byte) { u2crypt(u.rxKey, b) }
+
+// u2dirKey binds one direction label into the header key. Client and server use
+// different labels so the two directions never share a keystream, which would
+// let an observer XOR two ciphertexts with the same packet number back into
+// plaintext relationships.
+func u2dirKey(secret, shared []byte, label string) []byte {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte("cdt-u2-hdr-v1"))
+	m.Write(shared)
+	m.Write([]byte(label))
+	return m.Sum(nil)[:32]
+}
+
+func u2deriveKeys(secret, priv, peerPub []byte, client bool) (tx, rx []byte, err error) {
+	curve := ecdh.X25519()
+	pk, err := curve.NewPrivateKey(priv)
+	if err != nil {
+		return nil, nil, err
+	}
+	pp, err := curve.NewPublicKey(peerPub)
+	if err != nil {
+		return nil, nil, err
+	}
+	shared, err := pk.ECDH(pp)
+	if err != nil {
+		return nil, nil, err
+	}
+	c2s := u2dirKey(secret, shared, "c2s")
+	s2c := u2dirKey(secret, shared, "s2c")
+	if client {
+		return c2s, s2c, nil
+	}
+	return s2c, c2s, nil
+}
+
+func u2mac(secret, a, b []byte) []byte {
+	m := hmac.New(sha256.New, secret)
+	m.Write([]byte("cdt-u2-hs-v1"))
+	m.Write(a)
+	m.Write(b)
+	return m.Sum(nil)
+}
+
+func u2hdr(b []byte, typ byte, id, seq, ack uint32, bits uint64) {
 	b[0] = typ
 	binary.BigEndian.PutUint32(b[1:], id)
 	binary.BigEndian.PutUint32(b[5:], seq)
@@ -78,12 +161,13 @@ func u2hdr(b []byte, typ byte, id, seq, ack uint32, bits uint64, n int) {
 }
 
 type u2Listener struct {
-	c    *net.UDPConn
-	rate float64
-	ch   chan *u2conn
+	c      *net.UDPConn
+	rate   float64
+	ch     chan *u2conn
+	secret []byte
 }
 
-func ListenUDP2(addr string, mbps float64) (*u2Listener, error) {
+func ListenUDP2(addr string, mbps float64, secret []byte) (*u2Listener, error) {
 	a, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -94,7 +178,7 @@ func ListenUDP2(addr string, mbps float64) (*u2Listener, error) {
 	}
 	c.SetReadBuffer(4 << 20)
 	c.SetWriteBuffer(4 << 20)
-	l := &u2Listener{c: c, rate: mbps, ch: make(chan *u2conn, 16)}
+	l := &u2Listener{c: c, rate: mbps, ch: make(chan *u2conn, 16), secret: secret}
 	go l.loop()
 	return l, nil
 }
@@ -126,29 +210,49 @@ func (l *u2Listener) loop() {
 		typ := buf[0]
 		id := binary.BigEndian.Uint32(buf[1:])
 		if typ == u2Hello {
+			if n < 1+4+u2PubLen+u2MacLen {
+				continue
+			}
+			clientPub := append([]byte(nil), buf[5:5+u2PubLen]...)
+			mac := buf[5+u2PubLen : 5+u2PubLen+u2MacLen]
+			if !hmac.Equal(mac, u2mac(l.secret, clientPub, nil)) {
+				continue
+			}
 			if oldc, ok := conns[id]; ok {
 				oldc.once.Do(func() { close(oldc.closed) })
 				delete(conns, id)
 			}
-			if _, ok := conns[id]; !ok {
-				nc := &u2conn{
-					c: l.c, remote: addr, id: id,
-					waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
-					sig: make(chan struct{}, 1), closed: make(chan struct{}),
-					rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
-					srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
-				}
-				conns[id] = nc
-				go nc.pump()
-				go nc.watchStats()
-				select {
-				case l.ch <- nc:
-				default:
-				}
-				ack := make([]byte, u2Hdr)
-				u2hdr(ack, u2HelloAck, id, 0, 0, 0, 0)
-				l.c.WriteToUDP(ack, addr)
+			curve := ecdh.X25519()
+			priv, gerr := curve.GenerateKey(crand.Reader)
+			if gerr != nil {
+				continue
 			}
+			myPub := priv.PublicKey().Bytes()
+			txk, rxk, kerr := u2deriveKeys(l.secret, priv.Bytes(), clientPub, false)
+			if kerr != nil {
+				continue
+			}
+			nc := &u2conn{
+				c: l.c, remote: addr, id: id,
+				waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
+				sig: make(chan struct{}, 1), closed: make(chan struct{}),
+				rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
+				srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
+				txKey: txk, rxKey: rxk,
+			}
+			conns[id] = nc
+			go nc.pump()
+			go nc.watchStats()
+			select {
+			case l.ch <- nc:
+			default:
+			}
+			ack := make([]byte, 1+4+u2PubLen+u2MacLen)
+			ack[0] = u2HelloAck
+			binary.BigEndian.PutUint32(ack[1:], id)
+			copy(ack[5:], myPub)
+			copy(ack[5+u2PubLen:], u2mac(l.secret, clientPub, myPub))
+			l.c.WriteToUDP(ack, addr)
 			continue
 		}
 		if nc, ok := conns[id]; ok {
@@ -157,7 +261,7 @@ func (l *u2Listener) loop() {
 	}
 }
 
-func DialUDP2(addr string, mbps float64) (Conn, error) {
+func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
 	a, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -179,23 +283,57 @@ func DialUDP2(addr string, mbps float64) (Conn, error) {
 		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
 		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, own: true,
 	}
-	h := make([]byte, u2Hdr)
-	u2hdr(h, u2Hello, id, 0, 0, 0, 0)
+	// X25519 handshake: proves both sides know the secret and yields a header
+	// key that never appears on the wire in clear.
+	curve := ecdh.X25519()
+	priv, err := curve.GenerateKey(crand.Reader)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	myPub := priv.PublicKey().Bytes()
+	hello := make([]byte, 1+4+u2PubLen+u2MacLen)
+	hello[0] = u2Hello
+	binary.BigEndian.PutUint32(hello[1:], id)
+	copy(hello[5:], myPub)
+	copy(hello[5+u2PubLen:], u2mac([]byte(secret), myPub, nil))
+	var peerPub []byte
 	for i := 0; i < 10; i++ {
-		c.Write(h)
+		c.Write(hello)
 		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
-		b := make([]byte, 64)
+		b := make([]byte, 256)
 		n, err := c.Read(b)
-		if err == nil && n >= u2Hdr && b[0] == u2HelloAck {
-			c.SetReadDeadline(time.Time{})
-			nc.setup()
-			go nc.pump()
-			go nc.watchStats()
-			return nc, nil
+		if err == nil && n >= 1+4+u2PubLen+u2MacLen && b[0] == u2HelloAck {
+			got := binary.BigEndian.Uint32(b[1:])
+			if got != id {
+				continue
+			}
+			pp := b[5 : 5+u2PubLen]
+			mac := b[5+u2PubLen : 5+u2PubLen+u2MacLen]
+			if !hmac.Equal(mac, u2mac([]byte(secret), myPub, pp)) {
+				continue
+			}
+			peerPub = append([]byte(nil), pp...)
+			break
 		}
 	}
-	c.Close()
-	return nil, errors.New("udp2 handshake failed")
+	if peerPub == nil {
+		c.Close()
+		return nil, errors.New("cdt: udp2 handshake failed")
+	}
+	txKey, rxKey, err := u2deriveKeys([]byte(secret), priv.Bytes(), peerPub, true)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	nc.txKey = txKey
+	nc.rxKey = rxKey
+	c.SetReadDeadline(time.Time{})
+	nc.setup()
+	nc.u2HandshakeDone = true
+	go nc.pump()
+	go nc.watchStats()
+	return nc, nil
 }
 
 func (u *u2conn) setup() {
@@ -287,7 +425,7 @@ func (u *u2conn) pump() {
 				u.waiting[seq] = &u2seg{seq: seq, data: data, sent: now, first: now}
 				u.tokens -= float64(n + u2Hdr)
 				u.mu.Unlock()
-				u2hdr(segs[:], u2Data, u.id, seq, u.rcvAck(), u.rcvBits(), n)
+				u2hdr(segs[:], u2Data, u.id, seq, u.rcvAck(), u.rcvBits())
 				copy(segs[u2Hdr:], data)
 				u.send(segs[:u2Hdr+n])
 				u.mu.Lock()
@@ -319,7 +457,7 @@ func (u *u2conn) pump() {
 					s.tries++
 					s.sent = now
 					u.lost++
-					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits())
 					copy(segs[u2Hdr:], s.data)
 					u.send(segs[:u2Hdr+len(s.data)])
 					budget--
@@ -333,7 +471,7 @@ func (u *u2conn) pump() {
 					s.tries++
 					s.sent = now
 					u.lost++
-					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+					u2hdr(segs[:], u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits())
 					copy(segs[u2Hdr:], s.data)
 					u.send(segs[:u2Hdr+len(s.data)])
 					budget--
@@ -343,8 +481,11 @@ func (u *u2conn) pump() {
 		case <-st.C:
 			if u2statsOn {
 				u.mu.Lock()
-				log.Printf("u2stats inflight=%d tokens=%.0f srtt=%v acked=%d lost=%d dup=%d hi=%d rate=%.0f queued=%d recv=%d",
-					len(u.waiting), u.tokens, u.srtt, u.acked, u.lost, u.dupAck, u.hiSack, u.rate, len(u.out)-u.outOff, atomic.LoadInt64(&u.recvSeg))
+				tx := atomic.SwapInt64(&u.txSeg, 0)
+				ac := atomic.SwapInt64(&u.ackSeg, 0)
+				at := atomic.SwapInt64(&u.ackedTot, 0)
+				log.Printf("u2stats inflight=%d srtt=%v hi=%d queued=%d rate=%.0f | per5s tx=%d ackPkt=%d ackedSeg=%d | cum recv=%d",
+					len(u.waiting), u.srtt, u.hiSack, len(u.out)-u.outOff, u.rate, tx, ac, at, atomic.LoadInt64(&u.recvSeg))
 				u.mu.Unlock()
 			}
 		case <-pr.C:
@@ -357,6 +498,12 @@ func (u *u2conn) pump() {
 }
 
 func (u *u2conn) send(b []byte) {
+	if len(b) >= u2Hdr && b[0] != u2Hello && b[0] != u2HelloAck {
+		u.sealHdr(b)
+	}
+	if u2statsOn && len(b) > 0 && b[0] == u2Data {
+		atomic.AddInt64(&u.txSeg, 1)
+	}
 	if u.own {
 		u.c.Write(b)
 		return
@@ -386,6 +533,10 @@ func (u *u2conn) rcvBits() uint64 {
 }
 
 func (u *u2conn) feed(typ byte, b []byte) {
+	// The peer encrypts typ together with the ack/sack fields, so the
+	// type byte read off the wire is ciphertext: decrypt, then re-read.
+	u.openHdr(b)
+	typ = b[0]
 	if u2statsOn {
 		atomic.AddInt64(&u.recvSeg, 1)
 	}
@@ -395,6 +546,9 @@ func (u *u2conn) feed(typ byte, b []byte) {
 	}
 	seq := binary.BigEndian.Uint32(b[5:])
 	if typ == u2Ack {
+		if u2statsOn {
+			atomic.AddInt64(&u.ackSeg, 1)
+		}
 		u.onAck(seq, binary.BigEndian.Uint64(b[13:]))
 		return
 	}
@@ -430,7 +584,7 @@ func (u *u2conn) feed(typ byte, b []byte) {
 		u.push(d)
 	}
 	ab := make([]byte, u2Hdr)
-	u2hdr(ab, u2Ack, u.id, u.rcvAck(), 0, u.rcvBits(), 0)
+	u2hdr(ab, u2Ack, u.id, u.rcvAck(), 0, u.rcvBits())
 	u.send(ab)
 }
 
@@ -470,6 +624,9 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 		u.sampleRTT(sample)
 	}
 	u.acked += int64(cumDel)
+	if cumDel > 0 {
+		atomic.AddInt64(&u.ackedTot, int64(cumDel))
+	}
 	if cumDel > 0 && ack > u.lastAck {
 		u.lastAck = ack
 	}
@@ -511,7 +668,7 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 			}
 			sg.tries++
 			sg.sent = time.Now()
-			u2hdr(segs, u2Data, u.id, sg.seq, u.rcvAck(), u.rcvBits(), len(sg.data))
+			u2hdr(segs, u2Data, u.id, sg.seq, u.rcvAck(), u.rcvBits())
 			copy(segs[u2Hdr:], sg.data)
 			u.send(segs[:u2Hdr+len(sg.data)])
 			budget--
@@ -533,7 +690,7 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 			s.sent = time.Now()
 			u.lost++
 			b := make([]byte, u2Hdr+len(s.data))
-			u2hdr(b, u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits(), len(s.data))
+			u2hdr(b, u2Data, u.id, s.seq, u.rcvAck(), u.rcvBits())
 			copy(b[u2Hdr:], s.data)
 			u.send(b)
 			break
