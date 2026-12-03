@@ -276,6 +276,7 @@ func main() {
 			uc.sniPool = cfg.upSniPool
 		}
 		up := newTunnel(uc)
+		up.tlsCache = t.tlsCache
 		t.up = up
 		go up.probeLoop()
 	}

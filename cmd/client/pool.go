@@ -23,6 +23,7 @@ type slot struct {
 
 type tunnel struct {
 	cfg       config
+	tlsCache  *scopedSessionCache
 	mu        sync.Mutex
 	pool      []*slot
 	rr        uint
@@ -34,7 +35,7 @@ type tunnel struct {
 }
 
 func newTunnel(cfg config) *tunnel {
-	return &tunnel{cfg: cfg, hp: make(map[string]*health), socksUser: cfg.socksUser, socksPass: cfg.socksPass}
+	return &tunnel{cfg: cfg, tlsCache: newScopedSessionCache(), hp: make(map[string]*health), socksUser: cfg.socksUser, socksPass: cfg.socksPass}
 }
 
 func (t *tunnel) pickSNI() string {
