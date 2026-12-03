@@ -12,6 +12,7 @@ import (
 	"math/rand"
 	"net"
 	"os"
+	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -493,9 +494,13 @@ func (u *u2conn) pump() {
 					budget--
 				}
 			}
-			for _, s := range u.waiting {
+			for _, sq := range u.pendingSeqs() {
 				if budget <= 0 {
 					break
+				}
+				s, ok := u.waiting[sq]
+				if !ok {
+					continue
 				}
 				if now.Sub(s.sent) > rto {
 					s.tries++
@@ -646,19 +651,19 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 	cumDel := 0
 	var sample time.Duration
 	hasSample := false
-	// Sample the round trip from the highest acknowledged sequence, not from an
-	// arbitrary entry: ranging over the map yields random order, and during heavy
-	// loss the window holds segments that were first sent long ago. Taking one of
-	// those inflates srtt into the seconds and makes every retransmission timer
-	// useless. The newest acknowledged sequence is also the closest in time to
-	// the packet that triggered this ack.
-	var newest uint32
+	// Take the youngest acknowledged segment, not the newest sequence. Acks are
+	// cumulative, so one ack can cover the whole window; the highest sequence in
+	// it was queued behind everything else and its age includes the time spent
+	// waiting in the send window (about a second at these rates). The smallest
+	// age is the segment that left last and was acknowledged immediately, which
+	// is the real round trip.
 	for seq := range u.waiting {
 		if seq <= ack {
-			if sg := u.waiting[seq]; sg != nil && sg.tries == 0 && (!hasSample || seq > newest) {
-				newest = seq
-				sample = time.Since(sg.first)
-				hasSample = true
+			if sg := u.waiting[seq]; sg != nil && sg.tries == 0 {
+				if age := time.Since(sg.first); !hasSample || age < sample {
+					sample = age
+					hasSample = true
+				}
 			}
 			delete(u.waiting, seq)
 			cumDel++
@@ -684,8 +689,12 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 			hi = sq
 		}
 		if s, ok := u.waiting[sq]; ok {
+			// Selectively acknowledged segments can also have been queued for a
+			// while, so only a segment that just left gives a usable sample.
 			if s.tries == 0 {
-				u.sampleRTT(time.Since(s.first))
+				if age := time.Since(s.first); age < u.srtt*2 {
+					u.sampleRTT(age)
+				}
 			}
 			delete(u.waiting, sq)
 			u.acked++
@@ -694,20 +703,31 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 	if hi > u.hiSack {
 		u.hiSack = hi
 	}
-	// sackGapRepair: resend segments the peer is missing, within one RTT
+	// sackGapRepair resends what the peer reported missing. The previous version
+	// only inspected ack+1..ack+64, so with a deep receive buffer most holes were
+	// never repaired at all. Walking the outstanding set in order and skipping the
+	// bits the peer already has keeps the cost proportional to the work done.
 	if ack > 0 && u.hiSack > ack {
-		budget := 8
+		budget := 16
 		segs := make([]byte, u2Seg+u2Hdr)
-		for i := uint(0); i < 64 && budget > 0; i++ {
-			if bits&(1<<i) != 0 {
-				continue
-			}
-			sq := ack + 1 + uint32(i)
-			if sq > u.hiSack {
+		for _, sq := range u.pendingSeqs() {
+			if budget <= 0 {
 				break
 			}
+			if sq <= ack {
+				continue
+			}
+			if sq-ack > 64 {
+				// The syndrome covers 64 sequences beyond the cumulative ack;
+				// beyond that range the peer has said nothing about these
+				// segments, so leave them to the retransmission timer.
+				break
+			}
+			if bits&(1<<(sq-ack-1)) != 0 {
+				continue
+			}
 			sg, ok := u.waiting[sq]
-			if !ok || sg.tries > 8 {
+			if !ok || sg.tries > 12 {
 				continue
 			}
 			sg.tries++
@@ -742,6 +762,19 @@ func (u *u2conn) onAck(ack uint32, bits uint64) {
 		u.dupAck = 0
 	}
 	u.mu.Unlock()
+}
+
+// pendingSeqs returns outstanding sequence numbers in ascending order. Repair
+// must target the lowest one first: the peer's in-order delivery is blocked by
+// its lowest missing sequence, so retransmitting anything above it does not let
+// any buffered data through.
+func (u *u2conn) pendingSeqs() []uint32 {
+	seqs := make([]uint32, 0, len(u.waiting))
+	for seq := range u.waiting {
+		seqs = append(seqs, seq)
+	}
+	sort.Slice(seqs, func(i, j int) bool { return seqs[i] < seqs[j] })
+	return seqs
 }
 
 func (u *u2conn) sampleRTT(r time.Duration) {
