@@ -28,27 +28,37 @@ var (
 type frame struct {
 	typ byte
 	sid uint16
+	// seq numbers data frames within a stream. The transports below can be
+	// reordered (multiple parallel paths, UDP), so ordering is carried in the
+	// frame instead of being assumed from the byte stream.
+	seq uint32
 	pay []byte
 }
 
 func encodeFrame(f frame) []byte {
-	b := make([]byte, 7+len(f.pay))
+	b := make([]byte, 11+len(f.pay))
 	b[0] = f.typ
 	binary.BigEndian.PutUint16(b[1:], f.sid)
-	binary.BigEndian.PutUint32(b[3:], uint32(len(f.pay)))
-	copy(b[7:], f.pay)
+	binary.BigEndian.PutUint32(b[3:], f.seq)
+	binary.BigEndian.PutUint32(b[7:], uint32(len(f.pay)))
+	copy(b[11:], f.pay)
 	return b
 }
 
 func decodeFrame(b []byte) (frame, error) {
-	if len(b) < 7 {
+	if len(b) < 11 {
 		return frame{}, errShortFrame
 	}
-	n := int(binary.BigEndian.Uint32(b[3:]))
-	if n < 0 || 7+n > len(b) {
+	n := int(binary.BigEndian.Uint32(b[7:]))
+	if n < 0 || 11+n > len(b) {
 		return frame{}, errBadFrameLen
 	}
-	return frame{typ: b[0], sid: binary.BigEndian.Uint16(b[1:]), pay: b[7 : 7+n]}, nil
+	return frame{
+		typ: b[0],
+		sid: binary.BigEndian.Uint16(b[1:]),
+		seq: binary.BigEndian.Uint32(b[3:]),
+		pay: b[11 : 11+n],
+	}, nil
 }
 
 type sizeClass struct {

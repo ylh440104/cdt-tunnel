@@ -219,7 +219,7 @@ func (s *Session) handle(f frame) {
 		st := s.streams[f.sid]
 		s.mu.Unlock()
 		if st != nil {
-			st.deliver(f.pay)
+			st.deliver(f.seq, f.pay)
 		}
 	case tWin:
 		s.mu.Lock()
@@ -282,6 +282,14 @@ type Stream struct {
 	last   time.Time
 	eof    bool
 	closed bool
+
+	// sendSeq numbers outgoing data frames; recvSeq is the next frame expected
+	// from the peer and rbuf holds frames that arrived ahead of it. With a
+	// single ordered path this reassembly completes immediately, so the fast
+	// path is unchanged; with several paths it repairs the interleaving.
+	sendSeq uint32
+	recvSeq uint32
+	rbuf    map[uint32][]byte
 }
 
 func newStream(s *Session, id uint16, payload []byte) *Stream {
@@ -306,7 +314,7 @@ func (st *Stream) WritePacket(p []byte) error {
 	}
 	st.win -= int32(len(p))
 	st.mu.Unlock()
-	return st.s.send(frame{typ: tData, sid: st.id, pay: p})
+	return st.s.send(frame{typ: tData, sid: st.id, seq: st.takeSeq(), pay: p})
 }
 
 func (st *Stream) ReadPacket() ([]byte, error) {
@@ -347,7 +355,18 @@ func (st *Stream) ID() uint16 {
 	return st.id
 }
 
-func (st *Stream) deliver(b []byte) {
+// takeSeq hands out the next frame number for this stream. It must be called
+// with st.mu held or before the stream is shared; Write holds the lock, and
+// packet writes take it too after this change.
+func (st *Stream) takeSeq() uint32 {
+	st.mu.Lock()
+	seq := st.sendSeq
+	st.sendSeq++
+	st.mu.Unlock()
+	return seq
+}
+
+func (st *Stream) deliver(seq uint32, b []byte) {
 	st.mu.Lock()
 	if st.closed || st.eof {
 		st.mu.Unlock()
@@ -366,14 +385,48 @@ func (st *Stream) deliver(b []byte) {
 		st.mu.Unlock()
 		return
 	}
-	if st.buf.Len() > maxBuffer {
+	if st.buf.Len()+st.rbufBytes()+len(b) > maxBuffer {
 		st.mu.Unlock()
 		st.Close()
 		return
 	}
-	st.buf.Write(b)
+	// Frames may arrive out of order when they travel over several paths.
+	// Hold anything ahead of the expected number until the gap is filled.
+	if seq == st.recvSeq {
+		st.buf.Write(b)
+		st.recvSeq++
+		for {
+			next, ok := st.rbuf[st.recvSeq]
+			if !ok {
+				break
+			}
+			st.buf.Write(next)
+			delete(st.rbuf, st.recvSeq)
+			st.recvSeq++
+		}
+	} else if seq > st.recvSeq {
+		if st.rbuf == nil {
+			st.rbuf = make(map[uint32][]byte)
+		}
+		if _, dup := st.rbuf[seq]; !dup {
+			cp := make([]byte, len(b))
+			copy(cp, b)
+			st.rbuf[seq] = cp
+		}
+	}
+	// seq < recvSeq means a duplicate or a very late frame; drop it.
 	st.cond.Broadcast()
 	st.mu.Unlock()
+}
+
+// rbufBytes is the number of bytes held out of order, so the memory cap counts
+// them as well.
+func (st *Stream) rbufBytes() int {
+	n := 0
+	for _, v := range st.rbuf {
+		n += len(v)
+	}
+	return n
 }
 
 func (st *Stream) remoteClose() {
@@ -447,7 +500,7 @@ func (st *Stream) Write(p []byte) (int, error) {
 		if slow {
 			st.s.sha.jitter()
 		}
-		if err := st.s.send(frame{typ: tData, sid: st.id, pay: p[:n]}); err != nil {
+		if err := st.s.send(frame{typ: tData, sid: st.id, seq: st.takeSeq(), pay: p[:n]}); err != nil {
 			return total, err
 		}
 		total += n
