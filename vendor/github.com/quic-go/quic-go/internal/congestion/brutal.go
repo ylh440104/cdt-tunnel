@@ -28,6 +28,13 @@ type brutalSender struct {
 
 	lastSendTime  time.Time
 	lastCongEvent time.Time
+
+	// Token bucket state for pacing. Brutal knows the exact rate it wants, so
+	// spreading packets over time is what keeps the bottleneck queue short
+	// instead of dumping a whole window at once and forcing the link to drop
+	// the excess.
+	tokens   float64
+	lastFill time.Time
 }
 
 func brutalRate() protocol.ByteCount {
@@ -71,7 +78,32 @@ func (b *brutalSender) TimeUntilSend(bytesInFlight protocol.ByteCount) time.Time
 	return time.Time{}
 }
 
-func (b *brutalSender) HasPacingBudget(now time.Time) bool { return true }
+// HasPacingBudget spreads the configured rate over time with a token bucket.
+// Without it the window is released as one burst, which overruns shallow
+// bottleneck queues and turns the surplus into retransmissions.
+func (b *brutalSender) HasPacingBudget(now time.Time) bool {
+	if b.rate <= 0 {
+		return true
+	}
+	if b.lastFill.IsZero() {
+		b.lastFill = now
+		b.tokens = float64(b.maxDatagramSize) * 4
+	}
+	if elapsed := now.Sub(b.lastFill).Seconds(); elapsed > 0 {
+		b.tokens += float64(b.rate) * elapsed
+		b.lastFill = now
+		// Cap the burst at one window worth of tokens so a long idle period
+		// cannot be repaid as a flood.
+		if max := float64(b.rate) * 0.05; b.tokens > max {
+			b.tokens = max
+		}
+	}
+	if b.tokens >= float64(b.maxDatagramSize) {
+		b.tokens -= float64(b.maxDatagramSize)
+		return true
+	}
+	return false
+}
 
 func (b *brutalSender) OnPacketSent(sentTime time.Time, _ protocol.ByteCount, _ protocol.PacketNumber, _ protocol.ByteCount, _ bool) {
 	b.lastSendTime = sentTime

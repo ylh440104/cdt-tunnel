@@ -24,6 +24,19 @@ const (
 	sctpRemoteEncap = 132
 )
 
+// sctpBuffer is the socket buffer requested for SCTP associations. The kernel
+// default is around 208 KB, which caps a long fat link well below its capacity;
+// SCTP has no autotuning of its own.
+const sctpBuffer = 8 << 20
+
+// setSCTPBuffers raises both directions of one socket. Callers also need
+// net.sctp.rcvbuf_policy and net.sctp.sndbuf_policy set to 1, otherwise the
+// kernel clamps the request to net.core.rmem_max.
+func setSCTPBuffers(fd int) {
+	syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_RCVBUF, sctpBuffer)
+	syscall.SetsockoptInt(fd, syscall.SOL_SOCKET, syscall.SO_SNDBUF, sctpBuffer)
+}
+
 // sctpUDPEncaps mirrors struct sctp_udpencaps:
 //
 //	sctp_assoc_t          sue_assoc_id;
@@ -95,6 +108,7 @@ func ListenSCTP(addr string, encapPort int) (*SCTPListener, error) {
 			return nil, fmt.Errorf("cdt: sctp set udp encapsulation: %w", err)
 		}
 	}
+	setSCTPBuffers(fd)
 	if err := syscall.Bind(fd, &sa4); err != nil {
 		syscall.Close(fd)
 		return nil, fmt.Errorf("cdt: sctp bind %s: %w", addr, err)
@@ -163,6 +177,7 @@ func DialSCTP(addr string, timeout time.Duration, encapPort int) (Conn, error) {
 			return nil, fmt.Errorf("cdt: sctp set udp encapsulation: %w", err)
 		}
 	}
+	setSCTPBuffers(fd)
 	if err := syscall.SetNonblock(fd, true); err != nil {
 		syscall.Close(fd)
 		return nil, fmt.Errorf("cdt: sctp nonblock: %w", err)
@@ -250,6 +265,23 @@ func EnableSCTPUDPEncap(port int) (int, error) {
 		return old, fmt.Errorf("cdt: %s stayed at %d after writing %d", path, v, port)
 	}
 	return old, nil
+}
+
+// EnableSCTPLargeBuffers switches the two sysctls that make a per-socket SCTP
+// buffer request authoritative. Without them the kernel clamps SO_RCVBUF and
+// SO_SNDBUF to net.core.{r,w}mem_max (~208 KB by default), and SCTP has no
+// autotuning to work around it.
+func EnableSCTPLargeBuffers() error {
+	for _, name := range []string{"rcvbuf_policy", "sndbuf_policy"} {
+		path := "/proc/sys/net/sctp/" + name
+		if _, err := os.Stat(path); err != nil {
+			continue
+		}
+		if err := os.WriteFile(path, []byte("1"), 0o644); err != nil {
+			return fmt.Errorf("cdt: write %s: %w", path, err)
+		}
+	}
+	return nil
 }
 
 // SCTPUDPEncapActive reports the kernel's current encapsulation port, or 0 when

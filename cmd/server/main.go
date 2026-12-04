@@ -78,6 +78,7 @@ func main() {
 	h2 := flag.Bool("h2", false, "")
 	ownTLS := flag.Bool("owntls", false, "")
 	quicAddr := flag.String("quic", "", "")
+	brutalRate := flag.Float64("brutal-rate", 0, "QUIC send rate in Mbps for the Brutal controller (0 keeps the default)")
 	sctpAddr := flag.String("sctp", "", "listen for SCTP (IP protocol 132) on this address")
 	sctpEncap := flag.Int("sctp-udp-encap", 0, "expect SCTP inside UDP on this port (RFC 6951), 0 disables")
 	udp2Addr := flag.String("udp2", "", "")
@@ -114,6 +115,15 @@ func main() {
 	crt, err := tls.LoadX509KeyPair(*cert, *key)
 	if err != nil && !*plain {
 		log.Fatal(err)
+	}
+	if *brutalRate > 0 {
+		// Brutal's window is rate x RTT x gain, so a rate far above the real
+		// link floods the bottleneck queue and the extra packets are dropped
+		// and retransmitted, which costs more throughput than it buys. Setting
+		// it near the actual capacity is what the controller expects.
+		bits := int64(*brutalRate * 1000 * 1000)
+		os.Setenv("CDT_BRUTAL_RATE", strconv.FormatInt(bits, 10))
+		log.Printf("cdt: brutal rate %.1f Mbps", *brutalRate)
 	}
 	nextProtos := []string{"http/1.1"}
 	if *h2 {
@@ -283,6 +293,9 @@ func main() {
 		}()
 	}
 	if *sctpAddr != "" {
+		if berr := cdt.EnableSCTPLargeBuffers(); berr != nil {
+			log.Printf("cdt: sctp large buffers unavailable (%v), throughput will be capped by net.core limits", berr)
+		}
 		if *sctpEncap > 0 {
 			// The receive side of RFC 6951 is a namespace sysctl, not a socket
 			// option: a listener has no association yet, so setsockopt is a

@@ -17,5 +17,8 @@ func DialSCTP(addr string, timeout time.Duration, encapPort int) (Conn, error) {
 // EnableSCTPUDPEncap is unavailable without a kernel SCTP stack.
 func EnableSCTPUDPEncap(port int) (int, error) { return 0, ErrSCTPUnsupported }
 
+// EnableSCTPLargeBuffers is unavailable without a kernel SCTP stack.
+func EnableSCTPLargeBuffers() error { return ErrSCTPUnsupported }
+
 // SCTPUDPEncapActive reports 0 where SCTP does not exist.
 func SCTPUDPEncapActive() int { return 0 }

@@ -41,6 +41,7 @@ func main() {
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "auto", "")
 	quicServer := flag.String("quic-server", "", "QUIC endpoint used by auto mode, e.g. host:8446")
+	brutalRate := flag.Float64("brutal-rate", 0, "QUIC send rate in Mbps for the Brutal controller (0 keeps the default)")
 	sctpServer := flag.String("sctp-server", "", "SCTP endpoint used by -transport sctp, e.g. host:8448")
 	sctpEncap := flag.Int("sctp-udp-encap", 0, "send SCTP inside UDP on this port (RFC 6951), 0 sends raw protocol 132")
 	multipath := flag.Int("multipath", 1, "bond this many carriers into one session")
@@ -77,6 +78,12 @@ func main() {
 	noReuse := flag.Bool("no-reuse", false, "open a fresh tunnel session per proxied connection")
 	strict := flag.Bool("strict", false, "")
 	flag.Parse()
+	if *brutalRate > 0 {
+		// Brutal sizes its window from rate x RTT, so a rate far above the real
+		// link floods the bottleneck and the surplus is dropped and resent.
+		os.Setenv("CDT_BRUTAL_RATE", fmt.Sprintf("%d", int64(*brutalRate*1000*1000)))
+		log.Printf("cdt: brutal rate %.1f Mbps", *brutalRate)
+	}
 
 	if *genSecret {
 		s, err := cdt.GenerateSecret()
