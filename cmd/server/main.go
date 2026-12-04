@@ -297,6 +297,8 @@ func main() {
 				}
 				s, err := cdt.NewSessionSet(conn, sh, sec, false)
 				if err != nil {
+					// A silent drop here looks like a hung tunnel on the client.
+					log.Printf("cdt: udp2 session handshake failed: %v", err)
 					continue
 				}
 				go keepalive(s)
@@ -368,6 +370,9 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet,
 	authed := perr == nil && cdt.CheckAndMarkSIDSet(sec, sni, sid, remoteIP(c))
 	if frontedMode {
 		authed = true
+	}
+	if os.Getenv("CDT_DEBUG_SID") != "" {
+		log.Printf("cdt: debug auth sni=%q sid_len=%d err=%v authed=%v", sni, len(sid), perr, authed)
 	}
 	if !authed {
 		if serveCamo {

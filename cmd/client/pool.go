@@ -237,6 +237,9 @@ func (t *tunnel) get() (*cdt.Session, error) {
 		tried[ep] = true
 		s, err := t.dial(ep)
 		if err != nil {
+			// Dial failures used to be silent, which made a working server look
+			// like a hung tunnel. Always say why an endpoint was dropped.
+			log.Printf("cdt: dial %s failed: %v", ep, err)
 			t.markFail(ep)
 			lastErr = err
 			continue

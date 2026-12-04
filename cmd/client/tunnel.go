@@ -148,9 +148,16 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		NextProtos:            protos,
 		InsecureSkipVerify:    !cfg.cdn,
 		VerifyPeerCertificate: verifyHook(cfg),
+		// The Chrome spec we replay has no pre_shared_key extension, so utls
+		// cannot attach a cached ticket during a repeat handshake and panics
+		// instead of degrading. Skip resumption in that case rather than crash
+		// the whole client on the second connection.
+		PreferSkipResumptionOnNilExtension: true,
 	}
-	// Keep a session cache so repeat handshakes resume in one round trip, the
-	// way a browser does after its first visit.
+	// A session cache is attached so that repeat handshakes may resume when the
+	// spec carries a pre-shared key extension. The Chrome preset below does not,
+	// so in practice resumption is skipped (see the flag above); the cache is
+	// kept for specs that do include one.
 	if t.tlsCache != nil {
 		ucfg.ClientSessionCache = t.tlsCache.For(cfg.echConfig, sni)
 	}
@@ -238,11 +245,19 @@ type pinStore struct {
 	path string
 }
 
+// normalizePin accepts the forms openssl and browser UIs print: upper or lower
+// case, with or without colons and surrounding spaces.
+func normalizePin(s string) string {
+	s = strings.ReplaceAll(s, ":", "")
+	s = strings.ReplaceAll(s, " ", "")
+	return strings.ToLower(strings.TrimSpace(s))
+}
+
 func loadPin(pin, path string) *pinStore {
-	p := &pinStore{pin: pin, path: path}
+	p := &pinStore{pin: normalizePin(pin), path: path}
 	if p.pin == "" && path != "" {
 		if b, err := os.ReadFile(path); err == nil {
-			p.pin = strings.TrimSpace(string(b))
+			p.pin = normalizePin(string(b))
 		}
 	}
 	return p

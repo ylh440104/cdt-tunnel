@@ -622,8 +622,17 @@ func (u *u2conn) pump() {
 				tx := atomic.SwapInt64(&u.txSeg, 0)
 				ac := atomic.SwapInt64(&u.ackSeg, 0)
 				at := atomic.SwapInt64(&u.ackedTot, 0)
-				log.Printf("u2stats inflight=%d srtt=%v hi=%d queued=%d rate=%.0f | per5s tx=%d ackPkt=%d ackedSeg=%d | cum recv=%d",
-					len(u.waiting), u.srtt, u.hiSack, len(u.out)-u.outOff, u.rate, tx, ac, at, atomic.LoadInt64(&u.recvSeg))
+				// The lowest outstanding sequence is the one blocking the peer's
+				// in-order delivery; logging it shows whether repair is chasing
+				// the right segment.
+				lo := uint32(0)
+				for sq := range u.waiting {
+					if lo == 0 || sq < lo {
+						lo = sq
+					}
+				}
+				log.Printf("u2stats inflight=%d srtt=%v lo=%d hi=%d queued=%d rate=%.0f | per5s tx=%d ackPkt=%d ackedSeg=%d | cum recv=%d",
+					len(u.waiting), u.srtt, lo, u.hiSack, len(u.out)-u.outOff, u.rate, tx, ac, at, atomic.LoadInt64(&u.recvSeg))
 				u.mu.Unlock()
 			}
 		case <-pr.C:
