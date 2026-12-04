@@ -446,7 +446,40 @@ profile 是分片和填充策略，不会生成真实视频内容，也不是完
 1. `vendor/` 里的本地补丁要用「重新应用补丁」而不是「整体还原目录」。
 2. 性能问题先确认拥塞控制是否真的在生效，再怀疑架构。
 
-### 单连接限速与连接数
+### TCP Brutal 内核模块（可选）
+
+`kernel/tcpbrutal/` 提供一个可加载的 TCP 拥塞控制模块，把 Brutal 的思路搬到 TCP 上：`ssthresh` 回调返回当前窗口而不是减半，丢包不回退；同时把 cwnd 稳定在 `rate × RTT × gain` 的目标值。
+
+编译与加载（需要 `gcc`、`make` 与匹配内核的 `linux-headers`）：
+
+```bash
+cd kernel/tcpbrutal
+make
+insmod tcp_brutal.ko rate_mbps=30 gain_pct=150
+cat /proc/sys/net/ipv4/tcp_available_congestion_control   # 应出现 brutal
+```
+
+服务端会对每个隧道连接单独设置 `TCP_CONGESTION=brutal`，**不改机器全局默认**，因此同机其它服务仍用系统默认控制器。模块不存在时该调用失败并被忽略，连接退回默认控制器，不影响可用性。
+
+参数在运行时可变：
+
+```bash
+echo 50 > /sys/module/tcp_brutal/parameters/rate_mbps
+```
+
+实测（同一条移动网络链路，`h2` 单连接）：
+
+| 拥塞控制 | 单连接速率 |
+| --- | --- |
+| cubic（默认） | 105–213 KB/s |
+| bbr | 150–241 KB/s |
+| **brutal（本模块）** | **最高 736 KB/s，常见 376–428 KB/s** |
+
+它确实把 TCP 单连接提升了 2–4 倍，但**波动明显大于 QUIC**：有序字节流意味着丢失的段会阻塞后续数据交付，链路丢包率一变，有效吞吐就跟着跳。想稳定跑满带宽仍然要用 `quic` 承载。
+
+建议的 `rate_mbps`：设为略高于链路实测容量的值（本例 30），设得过大（如 200）会因 cwnd 过大引发重传风暴，部分连接直接失败。
+
+模块需要在内核升级后重新编译；重启后需重新 `insmod`。是否长期启用按实际网络决定，它不是默认部署的一部分。
 
 这条移动网络链路对**单个连接**限速，约 100–350 KB/s，但总带宽随连接数线性叠加。同样的 20 MB 目标、同一时段：
 
