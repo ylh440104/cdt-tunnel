@@ -10,6 +10,7 @@ import (
 	"log"
 	"os"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -26,6 +27,13 @@ const (
 type sessionPath struct {
 	conn Conn
 	enc  *codec
+	// stat measures how fast this carrier drains; weight is its share of the
+	// next frames. Both are nil for the fallback path that has no session.
+	stat   *laneStat
+	weight *atomic.Int32
+	// credit is used by the smooth weighted round-robin in pickPath and is
+	// guarded by Session.schedMu.
+	credit int32
 }
 
 type Session struct {
@@ -49,9 +57,15 @@ type Session struct {
 	// Several connections can carry one session. Sends rotate over them and
 	// each connection is read by its own goroutine, so a stalled or lossy
 	// connection only holds back the frames it carries.
-	paths   []*sessionPath
-	pathMu  sync.Mutex
-	pathIdx uint
+	paths  []*sessionPath
+	pathMu sync.Mutex
+	// snap is a copy of paths that the scheduler reads without allocating on
+	// the send path. It is rebuilt whenever the path set changes.
+	snap []*sessionPath
+	// schedMu guards the per-path credit used by pickPath.
+	schedMu sync.Mutex
+	// lastRebalance throttles the per-path weight recomputation.
+	lastRebalance time.Time
 	// token identifies the session when additional connections attach to it.
 	token [8]byte
 	// sendCh decouples writers from the read loop; see send and writeLoop.
@@ -59,25 +73,76 @@ type Session struct {
 }
 
 func (s *Session) addPath(conn Conn, enc *codec) {
-	p := &sessionPath{conn: conn, enc: enc}
+	p := newPath(conn, enc)
 	s.pathMu.Lock()
 	s.paths = append(s.paths, p)
+	s.rebuildSnapLocked()
 	s.pathMu.Unlock()
 	s.sha.Wait(0)
 	go s.readPath(p)
 }
 
-// pickPath returns the path for the next frame, rotating so that all
-// connections carry their share.
-func (s *Session) pickPath() *sessionPath {
+// rebuildSnapLocked refreshes the scheduler's view of the path set. The caller
+// holds pathMu. Replacing the slice rather than editing it keeps readers safe,
+// because a reader only ever holds an old, immutable header.
+func (s *Session) rebuildSnapLocked() {
+	next := make([]*sessionPath, len(s.paths))
+	copy(next, s.paths)
+	s.snap = next
+}
+
+// snapshot returns the current path set without allocating.
+func (s *Session) snapshot() []*sessionPath {
 	s.pathMu.Lock()
-	defer s.pathMu.Unlock()
-	if len(s.paths) == 0 {
+	local := s.snap
+	s.pathMu.Unlock()
+	return local
+}
+
+// newPath builds a path with its measurement and an even starting weight, so a
+// fresh carrier gets a fair share until its rate has been measured.
+func newPath(conn Conn, enc *codec) *sessionPath {
+	w := &atomic.Int32{}
+	w.Store(laneMaxWeight)
+	return &sessionPath{conn: conn, enc: enc, stat: &laneStat{}, weight: w}
+}
+
+// pickPath returns the path for the next frame. With several carriers it runs a
+// smooth weighted round-robin over the measured shares, so a slow or throttled
+// carrier receives proportionally fewer frames instead of holding back the
+// session.
+func (s *Session) pickPath() *sessionPath {
+	local := s.snapshot()
+
+	switch len(local) {
+	case 0:
 		return &sessionPath{conn: s.conn, enc: s.enc}
+	case 1:
+		return local[0]
 	}
-	p := s.paths[s.pathIdx%uint(len(s.paths))]
-	s.pathIdx++
-	return p
+
+	s.schedMu.Lock()
+	defer s.schedMu.Unlock()
+	var best *sessionPath
+	total := int32(0)
+	bestCredit := int32(-1 << 30)
+	for _, p := range local {
+		if p.weight == nil {
+			continue
+		}
+		w := p.weight.Load()
+		total += w
+		p.credit += w
+		if best == nil || p.credit > bestCredit {
+			best = p
+			bestCredit = p.credit
+		}
+	}
+	if best == nil {
+		return local[0]
+	}
+	best.credit -= total
+	return best
 }
 
 func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error) {
@@ -102,7 +167,8 @@ func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, e
 		return nil, err
 	}
 	s := newSessionCore(c, enc, sh)
-	s.paths = []*sessionPath{{conn: c, enc: enc}}
+	s.paths = []*sessionPath{newPath(c, enc)}
+	s.rebuildSnapLocked()
 	go s.writeLoop()
 	go s.readPath(s.paths[0])
 	return s, nil
@@ -193,7 +259,7 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 		c.Close()
 		return nil, err
 	}
-	first := &sessionPath{conn: c, enc: enc}
+	first := newPath(c, enc)
 	c.SetReadDeadline(time.Now().Add(aliveWindow))
 	f, err := readFrameFrom(c, enc)
 	c.SetReadDeadline(time.Time{})
@@ -224,6 +290,7 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 		// again. Hand the connection to readPath instead.
 		copy(s.token[:], f.pay)
 		s.paths = []*sessionPath{first}
+		s.rebuildSnapLocked()
 		reg.put(s.token, s)
 		go func() {
 			<-s.closed
@@ -234,6 +301,7 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 		return s, nil
 	}
 	s.paths = []*sessionPath{first}
+	s.rebuildSnapLocked()
 	reg.put(s.token, s)
 	go func() {
 		<-s.closed
@@ -337,9 +405,20 @@ func (s *Session) writeLoop() {
 			return
 		case o := <-s.sendCh:
 			s.sha.Wait(len(o.b))
+			start := time.Now()
 			if _, err := o.p.conn.Write(o.b); err != nil {
 				s.shutdown(err)
 				return
+			}
+			// Record how long the carrier took to accept the frame and, a few
+			// times per second, re-divide the session's traffic according to
+			// what each carrier has actually been draining.
+			if o.p.stat != nil {
+				o.p.stat.observe(len(o.b), time.Since(start))
+			}
+			if time.Since(s.lastRebalance) >= laneWindow {
+				s.lastRebalance = time.Now()
+				s.rebalance()
 			}
 			if s.budget > 0 {
 				s.mu.Lock()
@@ -410,6 +489,7 @@ func (s *Session) dropPath(p *sessionPath) {
 			break
 		}
 	}
+	s.rebuildSnapLocked()
 	s.pathMu.Unlock()
 	p.conn.Close()
 }

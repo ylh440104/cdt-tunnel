@@ -201,6 +201,20 @@ sysctl -w net.core.default_qdisc=fq
 
 `-multipath N` 在一个 QUIC 连接上打开多条独立 stream 作为会话 lane。它在同一条 QUIC 五元组中复用这些 stream，不需要为每条 lane 新建独立 QUIC 连接。
 
+**按阻塞自适应分配**：会话在每条 lane 上记录一次写操作在 `Write` 里停了多久。承载有空余时写入立刻返回，被限速的承载会让写入阻塞，这个差异对独立连接和共享连接都成立。调度器据此给每条 lane 一个 1–16 的权重，在权重上做平滑加权轮询。
+
+判据用「阻塞比例」而不是「实测速率」是刻意的：一条 QUIC 连接上的多条 stream 共享这条连接的容量，某条 lane 因为我们自己发得少而显得慢，用速率做判据就会继续少发它，形成错误的自我强化。共享连接上各 lane 都不阻塞，权重保持相等；只有真正被限速的独立承载才会降权。
+
+```bash
+# 打印每条 lane 的实测速率、权重与阻塞比例，用于确认调度行为
+CDT_LANES=1 cdt_cli -listen 127.0.0.1:1080 -server 203.0.113.10:443 \
+  -quic-server 203.0.113.10:8446 -transport quic -multipath 4 \
+  -secret-file "$HOME/.config/cdt/secret.txt" -sni node.invalid -pin "$CERT_PIN"
+# cdt: lane 0 rate=16745 B/s weight=16 blocked=0%
+```
+
+实测（本机环回，40 MB 目标）：各 lane 均未阻塞时权重保持 16/16/16/16，四 lane 2.38 / 3.11 MB/s 高于单 lane 的 1.94 / 1.61 MB/s。
+
 项目内置的 quic-go 版本经过本地修改以接入固定目标速率控制器和 pacing。依赖更新时应一并检查 `vendor/` 中的补丁。
 
 ### SCTP
