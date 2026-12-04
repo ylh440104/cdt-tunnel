@@ -448,36 +448,42 @@ profile 是分片和填充策略，不会生成真实视频内容，也不是完
 
 ### 借用域名透传（主动探测防护）
 
-服务端内置一批可借用的大厂域名。**未通过认证的连接如果 SNI 命中这些名字，会被原样 TCP 转发到那个真实站点**——探测者拿到的是对方的真证书、真页面，因为字节确实来自对方服务器。
+服务端内置一批可借用的域名。**未通过认证的连接如果 SNI 命中这些名字，会被原样 TCP 转发到那个真实站点**——探测者拿到的是对方的真证书、真页面，因为字节确实来自对方服务器。
+
+默认使用**国内大厂域名**（复用种子池的 97 个），理由有两条：
+
+1. 国际大厂在这里是负分：连接落在香港小机房，探测者一比对 SNI 与地址归属就会得出「代理」结论；而且大陆用户访问那些名字本身就需要代理，名字即信号。
+2. 国内大厂域名对大陆客户端是**日常流量**，且大型国内 CDN 在香港有边缘节点，SNI 与地址不冲突。
 
 ```bash
-# 内置 30 个大厂域名，默认启用；可用 -reality 追加
-cdt_srv ... -reality "www.example.org,dl.example.com"
+# 内置域名默认启用；可用 -reality 追加
+cdt_srv ... -reality "www.example.cn,dl.example.com"
 ```
 
 实测（从公网直接探测本机 443，不带任何凭证）：
 
 | 探测者发送的 SNI | 拿到的证书持有者 |
 | --- | --- |
-| `www.apple.com` | Apple Inc.，`CN=www.apple.com` |
-| `www.microsoft.com` | Microsoft Corporation，`CN=www.microsoft.com` |
-| `www.cloudflare.com` | `CN=www.cloudflare.com` |
-| `www.adobe.com` | Adobe Inc，`CN=*.adobe.com` |
+| `www.taobao.com` | Alibaba (China) Technology，`CN=*.tbcdn.cn` |
+| `www.jd.com` | 北京京东尚科，`CN=*.jd.com` |
+| `www.qq.com` | Tencent Technology (Shenzhen)，`CN=www.qq.com` |
+| `www.bilibili.com` | 上海幻电信息科技，`CN=*.bilibili.com` |
+| `www.zhihu.com` | 智者四海（北京）技术，`CN=*.zhihu.com` |
 
 而**认证客户端**（ClientHello 里带正确 SID）走本地 TLS + CDT 隧道，速度不受影响：
 
 ```bash
 cdt_cli -server 5.180.98.79:443 -quic-server 5.180.98.79:8446 \
-        -sni www.apple.com -transport quic \
+        -sni www.qq.com -transport quic \
         -secret-file sec.txt -pin 17ce8c951212874a20cd846f09d1681d7f933ba17d7cc77eb6629bf7c808969a
-# 实测 1.79–1.86 MB/s，20 MB 以上完整传输
+# 实测 2.05–2.06 MB/s，40 MB 完整传输
 ```
 
 注意三点：
 
-1. **必须用 `-pin`**，不能依赖证书名校验——我们对认证客户端出示的是自己那张证书，名字与借用的 SNI 不一致，这正是需要 pin 的原因。
-2. **借用的名字必须是服务端自己能访问的站点**，否则转发失败，看起来比没有 fallback 更糟。内置列表只收了实测可达的域名。
-3. 代价与 REALITY 相同：SNI 与目标 IP 不一致。它的说服力来自「转发真流量」——探测者除了能确认「这个 IP 能提供苹果页面」，得不到别的结论。
+1. **必须用 `-pin`**，不能依赖证书名校验——认证客户端拿到的是本机自己的证书，名字与借用的 SNI 不一致。
+2. **借用的名字必须是服务端自己能访问的站点**，否则转发失败，看起来比没有 fallback 更糟。种子里都是实测可达的域名。
+3. 与 REALITY 相同的取舍：SNI 与目标 IP 不一致，靠「转发真流量」把这个矛盾消化掉。
 
 ### 单流多路径（`-multipath`）
 

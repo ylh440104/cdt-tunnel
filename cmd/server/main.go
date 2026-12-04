@@ -317,7 +317,7 @@ func main() {
 	// Sessions that extra connections may attach to, for multipath.
 	bonds := cdt.NewBondRegistry()
 	// Names borrowed for active-probe resistance.
-	realityNames := realityList(*reality)
+	realityNames := realityNames(*reality)
 	log.Printf("cdt: reality relay names: %d", len(realityNames))
 	go srv.Serve(cl)
 
