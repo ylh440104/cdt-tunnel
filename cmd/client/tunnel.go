@@ -23,6 +23,7 @@ import (
 
 func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	cfg := t.cfg
+	rawServer := server
 	if cfg.hopFrom > 0 && cfg.hopTo >= cfg.hopFrom {
 		if h, _, err := net.SplitHostPort(server); err == nil {
 			port := cfg.hopFrom + mrand.IntN(cfg.hopTo-cfg.hopFrom+1)
@@ -39,7 +40,20 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if trans == "udp2" {
 		mbps := 50.0
 		_ = cfg.rate
-		c, uerr := cdt.DialUDP2(server, cfg.secret, mbps, 0)
+		// For UDP the hop range becomes a destination port pool: every packet
+		// picks a port, which defeats single-port blocking and spreads the flow
+		// across port numbers instead of pinning one per connection.
+		var ports []int
+		if cfg.hopFrom > 0 && cfg.hopTo >= cfg.hopFrom {
+			for p := cfg.hopFrom; p <= cfg.hopTo; p++ {
+				ports = append(ports, p)
+			}
+		}
+		uaddr := rawServer
+		if len(ports) == 0 {
+			uaddr = server
+		}
+		c, uerr := cdt.DialUDP2Hop(uaddr, cfg.secret, mbps, ports)
 		if uerr != nil {
 			return nil, uerr
 		}
@@ -96,6 +110,13 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	raw, err := d.Dial(network, server)
 	if err != nil {
 		return nil, err
+	}
+	// A larger receive buffer raises the advertised window, which is what lets
+	// BBR fill a long fat path. Without it the kernel window caps throughput
+	// below what the link could carry.
+	if tc, ok := raw.(*net.TCPConn); ok {
+		tc.SetReadBuffer(4 << 20)
+		tc.SetWriteBuffer(1 << 20)
 	}
 	host := server
 	if h, _, err := net.SplitHostPort(server); err == nil {

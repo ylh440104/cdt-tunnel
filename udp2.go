@@ -69,6 +69,10 @@ type u2conn struct {
 
 	txKey []byte
 	rxKey []byte
+	// hopPorts, when set, is the destination port pool. Every outgoing packet
+	// picks a port from it, so a single blocked or throttled port does not stop
+	// the session and the traffic is not concentrated on one port number.
+	hopPorts []int
 
 	rcvMu   sync.Mutex
 	rcvNext uint32
@@ -166,9 +170,47 @@ type u2Listener struct {
 	rate   float64
 	ch     chan *u2conn
 	secret []byte
+	reg    *u2registry
+}
+
+// u2registry holds the connections and the accept queue shared by every socket
+// a listener owns. Port hopping makes the client send each packet to a different
+// destination port, so a session has to be visible from all of them.
+type u2registry struct {
+	mu     sync.Mutex
+	conns  map[uint32]*u2conn
+	ch     chan *u2conn
+	secret []byte
+	rate   float64
+}
+
+func newU2Registry(mbps float64, secret []byte) *u2registry {
+	return &u2registry{
+		conns:  map[uint32]*u2conn{},
+		ch:     make(chan *u2conn, 64),
+		secret: secret,
+		rate:   mbps,
+	}
+}
+
+func (r *u2registry) lookup(id uint32) *u2conn {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.conns[id]
 }
 
 func ListenUDP2(addr string, mbps float64, secret []byte) (*u2Listener, error) {
+	return listenUDP2Ports(addr, nil, mbps, secret)
+}
+
+// ListenUDP2Hop listens on addr and additionally on every port in ports, all
+// sharing one connection table. The client may send successive packets to
+// different ports, so replies have to be routable from any of them.
+func ListenUDP2Hop(addr string, ports []int, mbps float64, secret []byte) (*u2Listener, error) {
+	return listenUDP2Ports(addr, ports, mbps, secret)
+}
+
+func listenUDP2Ports(addr string, ports []int, mbps float64, secret []byte) (*u2Listener, error) {
 	a, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
@@ -179,8 +221,26 @@ func ListenUDP2(addr string, mbps float64, secret []byte) (*u2Listener, error) {
 	}
 	c.SetReadBuffer(4 << 20)
 	c.SetWriteBuffer(4 << 20)
-	l := &u2Listener{c: c, rate: mbps, ch: make(chan *u2conn, 16), secret: secret}
+
+	reg := newU2Registry(mbps, secret)
+	l := &u2Listener{c: c, rate: mbps, ch: reg.ch, secret: secret, reg: reg}
 	go l.loop()
+
+	for _, p := range ports {
+		if p == a.Port {
+			continue
+		}
+		pa := &net.UDPAddr{IP: a.IP, Port: p}
+		pc, perr := net.ListenUDP("udp", pa)
+		if perr != nil {
+			log.Printf("cdt: udp2 hop port %d: %v", p, perr)
+			continue
+		}
+		pc.SetReadBuffer(4 << 20)
+		pc.SetWriteBuffer(4 << 20)
+		extra := &u2Listener{c: pc, rate: mbps, ch: reg.ch, secret: secret, reg: reg}
+		go extra.loop()
+	}
 	return l, nil
 }
 
@@ -198,7 +258,6 @@ func (l *u2Listener) Close() error { return l.c.Close() }
 
 func (l *u2Listener) loop() {
 	buf := make([]byte, u2Seg+u2Hdr+rtpHeaderLen+8)
-	conns := map[uint32]*u2conn{}
 	for {
 		n, addr, err := l.c.ReadFromUDP(buf)
 		if err != nil {
@@ -211,14 +270,14 @@ func (l *u2Listener) loop() {
 		// A WebRTC session on the wire starts with a STUN connectivity check and
 		// then carries media as RTP. Try the handshake shape first.
 		if hs, msgType, txid, ok := stunUnwrap(buf[:n]); ok && msgType == stunBindingRequest {
-			l.handleHello(hs, txid, addr, conns)
+			l.handleHello(hs, txid, addr)
 			continue
 		}
 		pkt, _, ssrc, ok := rtpUnwrap(buf[:n])
 		if !ok || len(pkt) < u2Hdr {
 			continue
 		}
-		if nc, ok := conns[ssrc]; ok {
+		if nc := l.reg.lookup(ssrc); nc != nil {
 			nc.feed(pkt[0], pkt)
 		}
 	}
@@ -227,7 +286,7 @@ func (l *u2Listener) loop() {
 // handleHello answers a STUN connectivity check that carries a valid CDT
 // handshake. Anything else is left unanswered, which is what an ICE agent does
 // with a check it cannot verify.
-func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr, conns map[uint32]*u2conn) {
+func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr) {
 	if len(hs) < 4+u2PubLen+u2MacLen {
 		return
 	}
@@ -237,10 +296,12 @@ func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr, co
 	if !hmac.Equal(mac, u2mac(l.secret, clientPub, nil)) {
 		return
 	}
-	if oldc, ok := conns[id]; ok {
+	l.reg.mu.Lock()
+	if oldc, ok := l.reg.conns[id]; ok {
 		oldc.once.Do(func() { close(oldc.closed) })
-		delete(conns, id)
+		delete(l.reg.conns, id)
 	}
+	l.reg.mu.Unlock()
 	curve := ecdh.X25519()
 	priv, gerr := curve.GenerateKey(crand.Reader)
 	if gerr != nil {
@@ -254,15 +315,17 @@ func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr, co
 		c: l.c, remote: addr, id: id,
 		waiting: map[uint32]*u2seg{}, rbuf: map[uint32][]byte{}, nextSeq: 1,
 		sig: make(chan struct{}, 1), closed: make(chan struct{}),
-		rate: l.rate * 1e6 / 8, maxRate: 256e6 / 8,
+		rate: l.reg.rate * 1e6 / 8, maxRate: 256e6 / 8,
 		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond,
 		txKey: txk, rxKey: rxk,
 	}
-	conns[id] = nc
+	l.reg.mu.Lock()
+	l.reg.conns[id] = nc
+	l.reg.mu.Unlock()
 	go nc.pump()
 	go nc.watchStats()
 	select {
-	case l.ch <- nc:
+	case l.reg.ch <- nc:
 	default:
 	}
 
@@ -276,11 +339,32 @@ func (l *u2Listener) handleHello(hs []byte, txid [12]byte, addr *net.UDPAddr, co
 }
 
 func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
+	return dialUDP2(addr, secret, mbps, nil)
+}
+
+// DialUDP2Hop connects with port hopping: every outgoing packet may take a
+// different destination port from ports. The server must listen on all of them
+// (see ListenUDP2Hop).
+func DialUDP2Hop(addr, secret string, mbps float64, ports []int) (Conn, error) {
+	if len(ports) < 2 {
+		return DialUDP2(addr, secret, mbps, 0)
+	}
+	return dialUDP2(addr, secret, mbps, ports)
+}
+
+func dialUDP2(addr, secret string, mbps float64, hopPorts []int) (Conn, error) {
 	a, err := net.ResolveUDPAddr("udp", addr)
 	if err != nil {
 		return nil, err
 	}
-	c, err := net.DialUDP("udp", nil, a)
+	// A connected socket cannot change destination port per packet, so hopping
+	// uses an unconnected one and writes with WriteToUDP.
+	var c *net.UDPConn
+	if len(hopPorts) > 0 {
+		c, err = net.ListenUDP("udp", nil)
+	} else {
+		c, err = net.DialUDP("udp", nil, a)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -296,6 +380,7 @@ func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
 		sig: make(chan struct{}, 1), closed: make(chan struct{}),
 		rate: mbps * 1e6 / 8, maxRate: 256e6 / 8,
 		srtt: 100 * time.Millisecond, rttvar: 50 * time.Millisecond, own: true,
+		hopPorts: hopPorts,
 	}
 	// X25519 handshake: proves both sides know the secret and yields a header
 	// key that never appears on the wire in clear.
@@ -321,10 +406,20 @@ func DialUDP2(addr, secret string, mbps, _ float64) (Conn, error) {
 
 	var peerPub []byte
 	for i := 0; i < 10; i++ {
-		c.Write(hello)
+		if len(hopPorts) > 0 {
+			c.WriteToUDP(hello, nc.hopTarget())
+		} else {
+			c.Write(hello)
+		}
 		c.SetReadDeadline(time.Now().Add(300 * time.Millisecond))
 		buf := make([]byte, 512)
-		n, rerr := c.Read(buf)
+		var n int
+		var rerr error
+		if len(hopPorts) > 0 {
+			n, _, rerr = c.ReadFromUDP(buf)
+		} else {
+			n, rerr = c.Read(buf)
+		}
 		if rerr != nil || n < stunHeaderLen {
 			continue
 		}
@@ -397,7 +492,15 @@ func (u *u2conn) pump() {
 	if u.own {
 		go func() {
 			for {
-				n, err := u.c.Read(rbuf)
+				var n int
+				var err error
+				if len(u.hopPorts) > 0 {
+					// Hopping uses an unconnected socket, so replies must be read
+					// with ReadFromUDP; the source port varies per packet.
+					n, _, err = u.c.ReadFromUDP(rbuf)
+				} else {
+					n, err = u.c.Read(rbuf)
+				}
 				if err != nil {
 					select {
 					case <-u.closed:
@@ -532,6 +635,17 @@ func (u *u2conn) pump() {
 	}
 }
 
+// hopTarget returns the destination for the next packet. With no hop pool it is
+// the fixed remote address.
+func (u *u2conn) hopTarget() *net.UDPAddr {
+	if len(u.hopPorts) == 0 {
+		return u.remote
+	}
+	dst := *u.remote
+	dst.Port = u.hopPorts[rand.Intn(len(u.hopPorts))]
+	return &dst
+}
+
 func (u *u2conn) send(b []byte) {
 	if len(b) < u2Hdr {
 		return
@@ -546,6 +660,10 @@ func (u *u2conn) send(b []byte) {
 	frame := make([]byte, rtpHeaderLen+len(b)+4)
 	out := rtpWrap(frame, b, uint16(seq), u.id, rtpTimestamp(seq))
 	if u.own {
+		if len(u.hopPorts) > 0 {
+			u.c.WriteToUDP(out, u.hopTarget())
+			return
+		}
 		u.c.Write(out)
 		return
 	}

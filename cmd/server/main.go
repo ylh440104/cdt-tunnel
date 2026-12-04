@@ -79,6 +79,7 @@ func main() {
 	ownTLS := flag.Bool("owntls", false, "")
 	quicAddr := flag.String("quic", "", "")
 	udp2Addr := flag.String("udp2", "", "")
+	udp2Hop := flag.String("udp2-hop", "", "")
 	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
 	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
 	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
@@ -241,7 +242,7 @@ func main() {
 	if herr := http2.ConfigureServer(srv, &http2.Server{
 		MaxConcurrentStreams:         128,
 		MaxReadFrameSize:             16777215,
-		MaxUploadBufferPerStream:     65536,
+		MaxUploadBufferPerStream:     262144,
 		MaxUploadBufferPerConnection: 1 << 20,
 	}); herr != nil {
 		log.Printf("cdt: http2 config: %v", herr)
@@ -269,7 +270,21 @@ func main() {
 		}()
 	}
 	if *udp2Addr != "" {
-		lu, err := cdt.ListenUDP2(*udp2Addr, 50, secKey)
+		var hopPorts []int
+		if *udp2Hop != "" {
+			lo, hi, ok := parseHopRange(*udp2Hop)
+			if !ok {
+				log.Fatalf("cdt: invalid -udp2-hop %q (want e.g. 20000-20010)", *udp2Hop)
+			}
+			if hi-lo+1 > 64 {
+				log.Fatalf("cdt: -udp2-hop spans %d ports, limit is 64", hi-lo+1)
+			}
+			for p := lo; p <= hi; p++ {
+				hopPorts = append(hopPorts, p)
+			}
+			log.Printf("cdt: udp2 hop ports %d-%d", lo, hi)
+		}
+		lu, err := cdt.ListenUDP2Hop(*udp2Addr, hopPorts, 50, secKey)
 		if err != nil {
 			log.Fatal(err)
 		}
@@ -313,6 +328,12 @@ func main() {
 			c, err := l.Accept()
 			if err != nil {
 				return
+			}
+			// Size the socket buffers before TLS: the server mostly writes, and a
+			// larger send buffer keeps BBR from stalling on kernel backpressure.
+			if tc, ok := c.(*net.TCPConn); ok {
+				tc.SetReadBuffer(1 << 20)
+				tc.SetWriteBuffer(4 << 20)
 			}
 			ip := remoteIP(c)
 			if !lim.acquire(ip) {
