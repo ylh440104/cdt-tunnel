@@ -78,6 +78,8 @@ func main() {
 	h2 := flag.Bool("h2", false, "")
 	ownTLS := flag.Bool("owntls", false, "")
 	quicAddr := flag.String("quic", "", "")
+	sctpAddr := flag.String("sctp", "", "listen for SCTP (IP protocol 132) on this address")
+	sctpEncap := flag.Int("sctp-udp-encap", 0, "expect SCTP inside UDP on this port (RFC 6951), 0 disables")
 	udp2Addr := flag.String("udp2", "", "")
 	udp2Hop := flag.String("udp2-hop", "", "")
 	reality := flag.String("reality", "", "extra hostnames to borrow for unauthenticated TLS, comma separated")
@@ -263,6 +265,43 @@ func main() {
 				}
 				s, err := cdt.NewSessionSet(conn, sh, sec, false)
 				if err != nil {
+					continue
+				}
+				go keepalive(s)
+				go cdt.Relay(s)
+			}
+		}()
+	}
+	if *sctpAddr != "" {
+		if *sctpEncap > 0 {
+			// The receive side of RFC 6951 is a namespace sysctl, not a socket
+			// option: a listener has no association yet, so setsockopt is a
+			// no-op there. Write the sysctl and report the previous value so the
+			// operator can see what changed.
+			prev, eerr := cdt.EnableSCTPUDPEncap(*sctpEncap)
+			if eerr != nil {
+				log.Fatalf("cdt: sctp udp encapsulation: %v", eerr)
+			}
+			log.Printf("cdt: net.sctp.udp_port %d -> %d", prev, *sctpEncap)
+		}
+		ls, serr := cdt.ListenSCTP(*sctpAddr, *sctpEncap)
+		if serr != nil {
+			log.Fatalf("cdt: sctp: %v", serr)
+		}
+		if *sctpEncap > 0 {
+			log.Printf("cdt: sctp listening on %s (protocol 132), udp encapsulation on %d", *sctpAddr, *sctpEncap)
+		} else {
+			log.Printf("cdt: sctp listening on %s (protocol 132)", *sctpAddr)
+		}
+		go func() {
+			for {
+				conn, aerr := ls.Accept()
+				if aerr != nil {
+					return
+				}
+				s, herr := cdt.NewSessionSet(conn, sh, sec, false)
+				if herr != nil {
+					log.Printf("cdt: sctp session handshake failed: %v", herr)
 					continue
 				}
 				go keepalive(s)

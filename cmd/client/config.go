@@ -14,6 +14,8 @@ type config struct {
 	path       string
 	transport  string
 	quicServer string
+	sctpServer string
+	sctpEncap  int
 	multipath  int
 	flvPath    string
 	secret     string

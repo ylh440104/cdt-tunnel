@@ -41,6 +41,8 @@ func main() {
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "auto", "")
 	quicServer := flag.String("quic-server", "", "QUIC endpoint used by auto mode, e.g. host:8446")
+	sctpServer := flag.String("sctp-server", "", "SCTP endpoint used by -transport sctp, e.g. host:8448")
+	sctpEncap := flag.Int("sctp-udp-encap", 0, "send SCTP inside UDP on this port (RFC 6951), 0 sends raw protocol 132")
 	multipath := flag.Int("multipath", 1, "bond this many carriers into one session")
 	flvPath := flag.String("flv-path", "", "")
 	secret := flag.String("secret", "", "")
@@ -219,6 +221,8 @@ func main() {
 		path:       *path,
 		transport:  *transport,
 		quicServer: *quicServer,
+		sctpServer: *sctpServer,
+		sctpEncap:  *sctpEncap,
 		multipath:  *multipath,
 		flvPath:    *flvPath,
 		secret:     *secret,

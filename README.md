@@ -507,6 +507,59 @@ cdt_cli ... -transport h2 -multipath 8
 
 已知问题：多路径下偶尔有单次连接完全失败（实测 4 条时 2 次里 1 次、8 条时 2 次里 1 次速度偏低），重连即可恢复。原因尚未定位，暂时按「实验性功能」使用，不要用于长连接的关键任务。
 
+### SCTP 承载（IP 协议 132）
+
+SCTP 是 TCP 和 UDP 之外的第三条 IP 传输路径。它自带多流、消息边界和心跳，**不经过 TCP 的拥塞控制与队列管理**，因此在 TCP 被运营商 QoS 压制的链路上是一条独立的通道。
+
+服务端监听：
+
+```bash
+cdt_srv -listen :8443 -cert crt.pem -key key.pem -secret-file sec.txt \
+  -sctp 0.0.0.0:8448
+```
+
+客户端连接：
+
+```bash
+cdt_cli -listen 127.0.0.1:1080 -server 5.180.98.79:8443 -secret-file sec.txt \
+  -sni 5-180-98-79.sslip.io -transport sctp -sctp-server 5.180.98.79:8448 \
+  -pin 17CE8C951212874A20CD846F09D1681D7F933BA17D7CC77EB6629BF7C808969A
+```
+
+实现说明：Linux 内核用普通 socket API 暴露 SCTP（`socket(AF_INET, SOCK_STREAM, 132)`），所以没有 cgo、没有外部库，交叉编译照常。连接用非阻塞 `connect` 加 `select` 超时，之后交给 `net.FileConn` 包装以获得 deadline 与 netpoll 支持。
+
+**平台要求**：
+
+| 平台 | 原生 SCTP | 说明 |
+|---|---|---|
+| Linux 服务器 | 可用 | 内核模块 `sctp`，多数发行版随包提供 |
+| Linux 桌面 | 可用 | 同上 |
+| OpenWrt 路由器 | 可用 | 需安装 `kmod-sctp` |
+| **Android** | **不可用** | 内核未编译该协议，加载模块需要 root、且绕过 SELinux 与模块签名 |
+
+客户端在缺少协议栈时返回明确的错误而不是挂起，`-transport auto` 也不会选 SCTP，因此移动端行为不受影响。
+
+**UDP 封装（RFC 6951）**：只有 TCP/UDP 能穿过 NAT 与安全组，所以裸 SCTP 在公网上通常不可达。内核支持把 SCTP 装进 UDP：
+
+```bash
+# 服务端：接收方向的封装端口是命名空间级 sysctl，没有对应的 socket 选项
+cdt_srv ... -sctp 0.0.0.0:8448 -sctp-udp-encap 8449
+# 客户端：告诉内核把 SCTP 发往远端的封装端口
+cdt_cli ... -transport sctp -sctp-server 5.180.98.79:8448 -sctp-udp-encap 8449
+```
+
+服务端会写 `net.sctp.udp_port` 并把改动前后的值打进日志，客户端用 `SCTP_REMOTE_UDP_ENCAPS_PORT`（选项号 132，参数是 144 字节的 `struct sctp_udpencaps`，传 int 会被拒绝并报 EINVAL）。
+
+限制要说清楚：`net.sctp.udp_port` 是**整个网络命名空间一个值**，因此单机环回无法同时满足两端的封装端口，双向封装只能在真实双机环境验证。本机环回可以验证的两件事都已确认：服务端确实把 SCTP 封装进 UDP 发出（抓包 `udp port 18449` 有包），以及原生协议 132 的完整传输。
+
+**实测（本机环回，8.75 MB 目标）**：
+
+| 模式 | 速率 | 备注 |
+|---|---|---|
+| 原生 SCTP（协议 132） | 0.99–1.29 MB/s | 抓包可见 INIT / INIT ACK / COOKIE ECHO 与 DATA 分块 |
+
+环回数字低于 QUIC 的 5–6 MB/s，原因是内核 SCTP 的默认 socket 缓冲远小于 CDT 为 QUIC 调整过的窗口，属可调项；跨公网的真实速率受带宽与丢包影响，需要在双机环境实测。
+
 ### TCP Brutal 内核模块（可选）
 
 `kernel/tcpbrutal/` 提供一个可加载的 TCP 拥塞控制模块，把 Brutal 的思路搬到 TCP 上：`ssthresh` 回调返回当前窗口而不是减半，丢包不回退；同时把 cwnd 稳定在 `rate × RTT × gain` 的目标值。

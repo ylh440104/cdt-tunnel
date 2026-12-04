@@ -33,6 +33,35 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if trans == "auto" {
 		trans = t.resolveTransport(server)
 	}
+	if trans == "sctp" {
+		// SCTP is the transport that escapes TCP congestion control entirely
+		// while still being a stream protocol with its own multi-streaming.
+		// Platforms without a kernel stack report ErrSCTPUnsupported so the
+		// caller can pick something else instead of hanging.
+		saddr := rawServer
+		if cfg.sctpServer != "" {
+			saddr = cfg.sctpServer
+		}
+		c, serr := cdt.DialSCTP(saddr, 10*time.Second, cfg.sctpEncap)
+		if serr != nil {
+			return nil, serr
+		}
+		sha := &cdt.Shaper{
+			PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter,
+			Profile: cfg.profile, Rate: cfg.rate, Modulate: cfg.rateMod,
+		}
+		sess, nerr := cdt.NewSession(c, sha, []byte(cfg.secret), true)
+		if nerr != nil {
+			return nil, nerr
+		}
+		if cfg.budget > 0 {
+			sess.SetBudget(cfg.budget)
+		}
+		if cfg.maxAge > 0 {
+			sess.SetMaxAge(time.Duration(cfg.maxAge) * time.Second)
+		}
+		return sess, nil
+	}
 	if trans == "udp2" {
 		mbps := 50.0
 		_ = cfg.rate
@@ -82,7 +111,37 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		} else if qsni == "" {
 			qsni = host
 		}
-		c, qerr := cdt.DialQUIC(qaddr, qsni, cdt.ALPNH3, loadPin(cfg.pin, cfg.tofu).verify)
+		pin := loadPin(cfg.pin, cfg.tofu).verify
+		// With multipath, open several streams on ONE connection: separate
+		// ordered lanes over a single five-tuple, so one lane's loss does not
+		// stall the session and the traffic still looks like one QUIC flow.
+		if cfg.multipath > 1 {
+			conns, qerr := cdt.DialQUICMulti(qaddr, qsni, cdt.ALPNH3, cfg.multipath, pin)
+			if qerr != nil {
+				return nil, qerr
+			}
+			sha := &cdt.Shaper{
+				PadMin: cfg.padMin, PadMax: cfg.padMax, JitterMs: cfg.jitter,
+				Profile: cfg.profile, Rate: cfg.rate, Modulate: cfg.rateMod,
+			}
+			sess, serr := cdt.NewSessionMulti(conns[0], sha, cfg.secretSet)
+			if serr != nil {
+				return nil, serr
+			}
+			for _, extra := range conns[1:] {
+				if aerr := sess.AddPath(extra, cfg.secretSet, true); aerr != nil {
+					log.Printf("cdt: quic lane attach failed: %v", aerr)
+				}
+			}
+			if cfg.budget > 0 {
+				sess.SetBudget(cfg.budget)
+			}
+			if cfg.maxAge > 0 {
+				sess.SetMaxAge(time.Duration(cfg.maxAge) * time.Second)
+			}
+			return sess, nil
+		}
+		c, qerr := cdt.DialQUIC(qaddr, qsni, cdt.ALPNH3, pin)
 		if qerr != nil {
 			return nil, qerr
 		}
