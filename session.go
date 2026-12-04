@@ -218,17 +218,20 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 
 	s := newSessionCore(c, enc, sh)
 	if f.typ == tHello && len(f.pay) == 8 {
-		// The client chooses the token so it can attach more connections to
-		// this session later.
+		// The client picked the token so it can attach more connections later.
+		// Do not block here waiting for the next frame: the peer's next move is
+		// to attach its extra lanes, and those need this accept loop to be free
+		// again. Hand the connection to readPath instead.
 		copy(s.token[:], f.pay)
-		c.SetReadDeadline(time.Now().Add(aliveWindow))
-		next, nerr := readFrameFrom(c, enc)
-		c.SetReadDeadline(time.Time{})
-		if nerr != nil {
-			c.Close()
-			return nil, nerr
-		}
-		f = next
+		s.paths = []*sessionPath{first}
+		reg.put(s.token, s)
+		go func() {
+			<-s.closed
+			reg.del(s.token)
+		}()
+		go s.writeLoop()
+		go s.readPath(first)
+		return s, nil
 	}
 	s.paths = []*sessionPath{first}
 	reg.put(s.token, s)

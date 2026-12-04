@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net"
 	"os"
+	"sync/atomic"
 	"time"
 
 	quic "github.com/quic-go/quic-go"
@@ -21,14 +22,21 @@ func init() {
 type quicConn struct {
 	s quic.Stream
 	c quic.Connection
+	// lanes counts the streams still open on c. Closing one lane on a
+	// multi-stream connection only closes that stream; the underlying
+	// connection is torn down once the last lane goes away.
+	lanes *int32
 }
 
 func (q *quicConn) Read(p []byte) (int, error)  { return q.s.Read(p) }
 func (q *quicConn) Write(p []byte) (int, error) { return q.s.Write(p) }
 
 func (q *quicConn) Close() error {
-	q.c.CloseWithError(0, "bye")
-	return q.s.Close()
+	err := q.s.Close()
+	if q.lanes == nil || atomic.AddInt32(q.lanes, -1) <= 0 {
+		q.c.CloseWithError(0, "bye")
+	}
+	return err
 }
 
 func (q *quicConn) SetReadDeadline(t time.Time) error {
@@ -201,12 +209,14 @@ func DialQUICMulti(addr, sni, alpn string, n int, pin func([][]byte, [][]*x509.C
 		return nil, err
 	}
 	out := make([]Conn, 0, n)
+	lanes := int32(n)
 	for i := 0; i < n; i++ {
 		s, serr := c.OpenStreamSync(ctx)
 		if serr != nil {
-			break
+			atomic.AddInt32(&lanes, -1)
+			continue
 		}
-		out = append(out, &quicConn{s: s, c: c})
+		out = append(out, &quicConn{s: s, c: c, lanes: &lanes})
 	}
 	if len(out) == 0 {
 		c.CloseWithError(1, "no stream")

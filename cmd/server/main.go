@@ -251,6 +251,9 @@ func main() {
 		log.Printf("cdt: http2 config: %v", herr)
 	}
 
+	// Sessions that extra connections may attach to, for multipath. Declared
+	// before the listeners so every transport can share the same registry.
+	bonds := cdt.NewBondRegistry()
 	if *quicAddr != "" {
 		lq, err := cdt.ListenQUIC(*quicAddr, crt, cdt.ALPNH3)
 		if err != nil {
@@ -263,8 +266,15 @@ func main() {
 				if err != nil {
 					continue
 				}
-				s, err := cdt.NewSessionSet(conn, sh, sec, false)
+				// Bonded, so extra lanes opened on the same QUIC connection can
+				// attach to the session that did the handshake instead of each
+				// being treated as a separate session.
+				s, err := cdt.NewSessionBonded(conn, sh, sec, bonds)
 				if err != nil {
+					continue
+				}
+				if s == nil {
+					// This stream joined an existing session as another path.
 					continue
 				}
 				go keepalive(s)
@@ -353,8 +363,6 @@ func main() {
 	lim = newIPLimiter(*maxPerIP)
 	frontedMode = *fronted
 	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
-	// Sessions that extra connections may attach to, for multipath.
-	bonds := cdt.NewBondRegistry()
 	// Names borrowed for active-probe resistance.
 	realityNames := realityNames(*reality)
 	log.Printf("cdt: reality relay names: %d", len(realityNames))
