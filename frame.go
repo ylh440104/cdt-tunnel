@@ -10,11 +10,18 @@ import (
 )
 
 const (
-	tOpen       = 1
-	tData       = 2
-	tClose      = 3
-	tWin        = 4
-	tPing       = 5
+	tOpen  = 1
+	tData  = 2
+	tClose = 3
+	tWin   = 4
+	tPing  = 5
+	// tAttach asks the peer to bind this connection to an existing session so
+	// the two share one stream table and frames can rotate over both.
+	tAttach = 6
+	// tHello announces the client's session token; the server adopts it so an
+	// attaching connection can be matched. Peers that predate multipath ignore
+	// the frame.
+	tHello      = 7
 	maxEnvelope = 4 << 20
 )
 

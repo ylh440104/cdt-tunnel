@@ -313,6 +313,8 @@ func main() {
 	lim = newIPLimiter(*maxPerIP)
 	frontedMode = *fronted
 	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
+	// Sessions that extra connections may attach to, for multipath.
+	bonds := cdt.NewBondRegistry()
 	go srv.Serve(cl)
 
 	log.Printf("cdt: dual-face listening on %s mask=%s fallback=%s", *listen, *mask, *fallback)
@@ -345,7 +347,7 @@ func main() {
 			}
 			go func(c net.Conn, ip string) {
 				defer lim.release(ip)
-				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos, *serveCamo)
+				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos, *serveCamo, bonds)
 			}(c, ip)
 		}
 	}
@@ -357,7 +359,7 @@ func main() {
 	serve(ln)
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string, serveCamo bool) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string, serveCamo bool, bonds *cdt.BondRegistry) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -436,8 +438,13 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet,
 				tc.Close()
 				return
 			}
-			s, err := cdt.NewSessionSet(conn, sh, sec, false)
+			s, err := cdt.NewSessionBonded(conn, sh, sec, bonds)
 			if err != nil {
+				return
+			}
+			// A nil session means this connection joined an existing one as an
+			// extra path; it has no streams of its own to serve.
+			if s == nil {
 				return
 			}
 			go keepalive(s)

@@ -2,7 +2,9 @@ package cdt
 
 import (
 	"bytes"
+	"crypto/rand"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -17,6 +19,13 @@ const (
 	maxBuffer   = 2 * initWindow
 	aliveWindow = 90 * time.Second
 )
+
+// sessionPath is one underlying connection of a session. Each carries its own
+// codec because every connection performs its own key exchange.
+type sessionPath struct {
+	conn Conn
+	enc  *codec
+}
 
 type Session struct {
 	tr       *traceStat
@@ -35,6 +44,37 @@ type Session struct {
 	maxAge   time.Duration
 	budget   int64
 	retired  bool
+
+	// Several connections can carry one session. Sends rotate over them and
+	// each connection is read by its own goroutine, so a stalled or lossy
+	// connection only holds back the frames it carries.
+	paths   []*sessionPath
+	pathMu  sync.Mutex
+	pathIdx uint
+	// token identifies the session when additional connections attach to it.
+	token [8]byte
+}
+
+func (s *Session) addPath(conn Conn, enc *codec) {
+	p := &sessionPath{conn: conn, enc: enc}
+	s.pathMu.Lock()
+	s.paths = append(s.paths, p)
+	s.pathMu.Unlock()
+	s.sha.Wait(0)
+	go s.readPath(p)
+}
+
+// pickPath returns the path for the next frame, rotating so that all
+// connections carry their share.
+func (s *Session) pickPath() *sessionPath {
+	s.pathMu.Lock()
+	defer s.pathMu.Unlock()
+	if len(s.paths) == 0 {
+		return &sessionPath{conn: s.conn, enc: s.enc}
+	}
+	p := s.paths[s.pathIdx%uint(len(s.paths))]
+	s.pathIdx++
+	return p
 }
 
 func NewSession(c Conn, sh *Shaper, secret []byte, client bool) (*Session, error) {
@@ -58,6 +98,22 @@ func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, e
 		c.Close()
 		return nil, err
 	}
+	s := newSessionCore(c, enc, sh)
+	s.paths = []*sessionPath{{conn: c, enc: enc}}
+	if client {
+		// Announce the session token so additional connections can attach to
+		// it. Servers that do not understand tHello simply ignore it.
+		tok := s.token
+		if _, err := c.Write(sh.Wrap(enc.seal(encodeFrame(frame{typ: tHello, pay: tok[:]})))); err != nil {
+			c.Close()
+			return nil, err
+		}
+	}
+	go s.readPath(s.paths[0])
+	return s, nil
+}
+
+func newSessionCore(c Conn, enc *codec, sh *Shaper) *Session {
 	s := &Session{
 		birth:    time.Now(),
 		enc:      enc,
@@ -68,12 +124,127 @@ func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, e
 		acceptCh: make(chan *Stream, 64),
 		closed:   make(chan struct{}),
 	}
+	if _, err := rand.Read(s.token[:]); err != nil {
+		c.Close()
+		return s
+	}
 	if traceOn {
 		s.tr = newTraceStat()
 		traceReg.Store(s, s.tr)
 	}
-	go s.readLoop()
+	return s
+}
+
+// Token identifies this session so additional connections can attach to it.
+func (s *Session) Token() [8]byte { return s.token }
+
+type BondRegistry struct {
+	mu sync.Mutex
+	m  map[[8]byte]*Session
+}
+
+func NewBondRegistry() *BondRegistry {
+	return &BondRegistry{m: make(map[[8]byte]*Session)}
+}
+
+func (r *BondRegistry) put(t [8]byte, s *Session) {
+	r.mu.Lock()
+	r.m[t] = s
+	r.mu.Unlock()
+}
+
+func (r *BondRegistry) get(t [8]byte) *Session {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return r.m[t]
+}
+
+func (r *BondRegistry) del(t [8]byte) {
+	r.mu.Lock()
+	delete(r.m, t)
+	r.mu.Unlock()
+}
+
+// NewSessionBonded is the server-side constructor. It reads the first frame to
+// see whether this connection wants to join an existing session (tAttach) or
+// starts a new one. A peer that never sends tAttach behaves exactly as before.
+// It returns a nil session when the connection was attached to another one.
+func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*Session, error) {
+	c2s, s2c, err := exchangeSet(c, set, false)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	enc, err := newCodec(c2s, s2c, false)
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	first := &sessionPath{conn: c, enc: enc}
+	c.SetReadDeadline(time.Now().Add(aliveWindow))
+	f, err := readFrameFrom(c, enc)
+	c.SetReadDeadline(time.Time{})
+	if err != nil {
+		c.Close()
+		return nil, err
+	}
+	if f.typ == tAttach && len(f.pay) == 8 {
+		var tok [8]byte
+		copy(tok[:], f.pay)
+		host := reg.get(tok)
+		if host == nil {
+			c.Close()
+			return nil, errors.New("cdt: attach to unknown session")
+		}
+		host.addPath(c, enc)
+		return nil, nil
+	}
+
+	s := newSessionCore(c, enc, sh)
+	if f.typ == tHello && len(f.pay) == 8 {
+		// The client chooses the token so it can attach more connections to
+		// this session later.
+		copy(s.token[:], f.pay)
+		c.SetReadDeadline(time.Now().Add(aliveWindow))
+		next, nerr := readFrameFrom(c, enc)
+		c.SetReadDeadline(time.Time{})
+		if nerr != nil {
+			c.Close()
+			return nil, nerr
+		}
+		f = next
+	}
+	s.paths = []*sessionPath{first}
+	reg.put(s.token, s)
+	go func() {
+		<-s.closed
+		reg.del(s.token)
+	}()
+	s.handle(f)
+	go s.readPath(first)
 	return s, nil
+}
+
+// AddPath performs the key exchange on an extra connection and attaches it to
+// this session. Frames then rotate across all attached connections.
+func (s *Session) AddPath(c Conn, set *SecretSet, client bool) error {
+	c2s, s2c, err := exchangeSet(c, set, client)
+	if err != nil {
+		c.Close()
+		return err
+	}
+	enc, err := newCodec(c2s, s2c, client)
+	if err != nil {
+		c.Close()
+		return err
+	}
+	tok := s.token
+	if _, err := c.Write(s.sha.Wrap(enc.seal(encodeFrame(frame{typ: tAttach, pay: tok[:]})))); err != nil {
+		c.Close()
+		return err
+	}
+	s.addPath(c, enc)
+	return nil
 }
 
 func (s *Session) Closed() <-chan struct{} {
@@ -114,12 +285,13 @@ func (s *Session) send(f frame) error {
 		return io.ErrClosedPipe
 	default:
 	}
-	b := s.sha.Wrap(s.enc.seal(encodeFrame(f)))
+	p := s.pickPath()
+	b := s.sha.Wrap(p.enc.seal(encodeFrame(f)))
 	if s.tr != nil {
 		s.tr.add(int(f.typ), len(b))
 	}
 	s.sha.Wait(len(b))
-	_, err := s.conn.Write(b)
+	_, err := p.conn.Write(b)
 	if err == nil && s.budget > 0 {
 		s.mu.Lock()
 		s.bytes += int64(len(b))
@@ -159,22 +331,47 @@ func (s *Session) Ping() error {
 	return s.send(frame{typ: tPing})
 }
 
-func (s *Session) readLoop() {
+// readPath reads one underlying connection until it fails. A session with
+// several paths runs one of these per path; a dead path simply stops feeding
+// frames instead of tearing the session down.
+func (s *Session) readPath(p *sessionPath) {
+	first := p.conn == s.conn
 	for {
-		s.conn.SetReadDeadline(time.Now().Add(aliveWindow))
-		f, err := s.readFrame()
+		p.conn.SetReadDeadline(time.Now().Add(aliveWindow))
+		f, err := s.readFrameFrom(p)
 		if err != nil {
-			s.shutdown(err)
+			if first {
+				s.shutdown(err)
+			} else {
+				s.dropPath(p)
+			}
 			return
 		}
-		s.conn.SetReadDeadline(time.Time{})
+		p.conn.SetReadDeadline(time.Time{})
 		s.handle(f)
 	}
 }
 
-func (s *Session) readFrame() (frame, error) {
+func (s *Session) dropPath(p *sessionPath) {
+	s.pathMu.Lock()
+	for i, cur := range s.paths {
+		if cur == p {
+			s.paths = append(s.paths[:i], s.paths[i+1:]...)
+			break
+		}
+	}
+	s.pathMu.Unlock()
+	p.conn.Close()
+}
+
+func (s *Session) readFrameFrom(p *sessionPath) (frame, error) {
+	return readFrameFrom(p.conn, p.enc)
+}
+
+// readFrameFrom decodes one framed record from a connection using its codec.
+func readFrameFrom(c Conn, enc *codec) (frame, error) {
 	var h [8]byte
-	if _, err := io.ReadFull(s.conn, h[:]); err != nil {
+	if _, err := io.ReadFull(c, h[:]); err != nil {
 		return frame{}, err
 	}
 	pad := int(binary.BigEndian.Uint32(h[0:]))
@@ -183,13 +380,13 @@ func (s *Session) readFrame() (frame, error) {
 		return frame{}, errBadEnvelope
 	}
 	buf := make([]byte, pad+n)
-	if _, err := io.ReadFull(s.conn, buf); err != nil {
+	if _, err := io.ReadFull(c, buf); err != nil {
 		return frame{}, err
 	}
 	if n == 0 {
 		return frame{}, errShortFrame
 	}
-	plain, err := s.enc.open(buf[pad:])
+	plain, err := enc.open(buf[pad:])
 	if err != nil {
 		return frame{}, err
 	}
