@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"os"
 	"sync"
 	"time"
@@ -195,6 +196,9 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 	if err != nil {
 		c.Close()
 		return nil, err
+	}
+	if os.Getenv("CDT_DEBUG_BOND") != "" {
+		log.Printf("cdt: bond first frame typ=%d len=%d", f.typ, len(f.pay))
 	}
 	if f.typ == tAttach && len(f.pay) == 8 {
 		var tok [8]byte

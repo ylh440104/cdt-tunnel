@@ -3,20 +3,16 @@ package main
 import (
 	"crypto/sha256"
 	"crypto/x509"
-	"encoding/base64"
 	"encoding/hex"
 	"errors"
-	"fmt"
+	"log"
 	mrand "math/rand/v2"
 	"net"
-	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
-
-	utls "github.com/refraction-networking/utls"
 
 	"cdt"
 )
@@ -102,139 +98,42 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		}
 		return sess, nil
 	}
-	network := "tcp"
-	if cfg.family == "4" {
-		network = "tcp4"
-	} else if cfg.family == "6" {
-		network = "tcp6"
-	}
-	to := cfg.dialTO
-	if to <= 0 {
-		to = 5 * time.Second
-	}
-	d := &net.Dialer{Timeout: to}
-	raw, err := d.Dial(network, server)
+	tr, err := t.establish(server, trans)
 	if err != nil {
 		return nil, err
 	}
-	// A larger receive buffer raises the advertised window, which is what lets
-	// BBR fill a long fat path. Without it the kernel window caps throughput
-	// below what the link could carry.
-	if tc, ok := raw.(*net.TCPConn); ok {
-		tc.SetReadBuffer(4 << 20)
-		tc.SetWriteBuffer(1 << 20)
-	}
-	host := server
-	if h, _, err := net.SplitHostPort(server); err == nil {
-		host = h
-	}
-	sni := cfg.sni
-	if len(cfg.sniPool) > 0 {
-		sni = t.pickSNI()
-	} else if sni == "" {
-		sni = host
-	}
-	protos := []string{"h2", "http/1.1"}
-	spec, err := utls.UTLSIdToSpec(utls.HelloChrome_Auto)
-	if err != nil {
-		raw.Close()
-		return nil, err
-	}
-	for i := range spec.Extensions {
-		if a, ok := spec.Extensions[i].(*utls.ALPNExtension); ok {
-			a.AlpnProtocols = protos
-		}
-	}
-	var hs net.Conn = raw
-	if cfg.sniSplit > 0 {
-		hs = &sniSplitConn{Conn: raw, splitAt: cfg.sniSplit, disorder: cfg.sniDisord, delay: cfg.sniDelay}
-	}
-	ucfg := &utls.Config{
-		ServerName:            sni,
-		NextProtos:            protos,
-		InsecureSkipVerify:    !cfg.cdn,
-		VerifyPeerCertificate: verifyHook(cfg),
-		// The Chrome spec we replay has no pre_shared_key extension, so utls
-		// cannot attach a cached ticket during a repeat handshake and panics
-		// instead of degrading. Skip resumption in that case rather than crash
-		// the whole client on the second connection.
-		PreferSkipResumptionOnNilExtension: true,
-	}
-	// A session cache is attached so that repeat handshakes may resume when the
-	// spec carries a pre-shared key extension. The Chrome preset below does not,
-	// so in practice resumption is skipped (see the flag above); the cache is
-	// kept for specs that do include one.
-	if t.tlsCache != nil {
-		ucfg.ClientSessionCache = t.tlsCache.For(cfg.echConfig, sni)
-	}
-	if cfg.echConfig != "" {
-		list, derr := base64.StdEncoding.DecodeString(cfg.echConfig)
-		if derr != nil {
-			raw.Close()
-			return nil, fmt.Errorf("cdt: bad -ech-config: %w", derr)
-		}
-		ucfg.EncryptedClientHelloConfigList = list
-	}
-	uc := utls.UClient(hs, ucfg, utls.HelloCustom)
-	if err := uc.ApplyPreset(&spec); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	if err := uc.BuildHandshakeState(); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	sidName := sni
-	if len(ucfg.EncryptedClientHelloConfigList) > 0 {
-		if cfgBytes, cerr := cdt.ECHConfigFromList(ucfg.EncryptedClientHelloConfigList); cerr == nil {
-			if outer, _, _, perr := cdt.ParseECHConfig(cfgBytes); perr == nil && outer != "" {
-				sidName = outer
-			}
-		}
-	}
-	uc.HandshakeState.Hello.SessionId = cdt.MakeSIDSet(cfg.secretSet, sidName)
-	if err := uc.MarshalClientHello(); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	raw.SetDeadline(time.Now().Add(15 * time.Second))
-	if err := uc.Handshake(); err != nil {
-		raw.Close()
-		return nil, err
-	}
-	raw.SetDeadline(time.Time{})
-	var tr cdt.Conn
-	if trans == "flv" || trans == "h2" {
-		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeTokenSet(cfg.secretSet))
-		var c cdt.Conn
-		if trans == "h2" {
-			c, err = cdt.DialH2(uc, sni, target)
-		} else {
-			c, err = cdt.DialFLV(uc, sni, target)
-		}
-		if err != nil {
-			uc.Close()
-			return nil, err
-		}
-		tr = c
-	} else {
-		ws, err := cdt.DialWS(uc, sni, cfg.path, cdt.MakeTokenSet(cfg.secretSet))
-		if err != nil {
-			uc.Close()
-			return nil, err
-		}
-		tr = cdt.NewWSStream(ws)
-	}
-	sess, err := cdt.NewSessionSet(tr, &cdt.Shaper{
+	sha := &cdt.Shaper{
 		PadMin:   cfg.padMin,
 		PadMax:   cfg.padMax,
 		JitterMs: cfg.jitter,
 		Profile:  cfg.profile,
 		Rate:     cfg.rate,
 		Modulate: cfg.rateMod,
-	}, cfg.secretSet, true)
+	}
+	var sess *cdt.Session
+	if cfg.multipath > 1 {
+		sess, err = cdt.NewSessionMulti(tr, sha, cfg.secretSet)
+	} else {
+		sess, err = cdt.NewSessionSet(tr, sha, cfg.secretSet, true)
+	}
 	if err != nil {
 		return nil, err
+	}
+	if cfg.multipath > 1 {
+		// Bond extra carriers to this session. Frames then rotate across all of
+		// them, so one lossy connection no longer caps the whole stream.
+		for i := 1; i < cfg.multipath; i++ {
+			go func() {
+				c2, eerr := t.establish(server, trans)
+				if eerr != nil {
+					log.Printf("cdt: multipath carrier failed: %v", eerr)
+					return
+				}
+				if aerr := sess.AddPath(c2, cfg.secretSet, true); aerr != nil {
+					log.Printf("cdt: multipath attach failed: %v", aerr)
+				}
+			}()
+		}
 	}
 	if cfg.budget > 0 {
 		sess.SetBudget(cfg.budget)

@@ -14,6 +14,7 @@ type config struct {
 	path       string
 	transport  string
 	quicServer string
+	multipath  int
 	flvPath    string
 	secret     string
 	pin        string

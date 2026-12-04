@@ -41,6 +41,7 @@ func main() {
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "auto", "")
 	quicServer := flag.String("quic-server", "", "QUIC endpoint used by auto mode, e.g. host:8446")
+	multipath := flag.Int("multipath", 1, "bond this many carriers into one session")
 	flvPath := flag.String("flv-path", "", "")
 	secret := flag.String("secret", "", "")
 	secretFile := flag.String("secret-file", "", "")
@@ -218,6 +219,7 @@ func main() {
 		path:       *path,
 		transport:  *transport,
 		quicServer: *quicServer,
+		multipath:  *multipath,
 		flvPath:    *flvPath,
 		secret:     *secret,
 		pin:        *pin,
