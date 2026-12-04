@@ -80,6 +80,7 @@ func main() {
 	quicAddr := flag.String("quic", "", "")
 	udp2Addr := flag.String("udp2", "", "")
 	udp2Hop := flag.String("udp2-hop", "", "")
+	reality := flag.String("reality", "", "extra hostnames to borrow for unauthenticated TLS, comma separated")
 	hopRange := flag.String("hop-range", "", "extra TCP ports to serve, e.g. 20000-20010")
 	echPublicName := flag.String("ech-public-name", "", "outer SNI shown to observers; enables ECH when set")
 	echKeyFile := flag.String("ech-key-file", "", "persist the ECH key here so restarts keep the same config")
@@ -315,6 +316,9 @@ func main() {
 	cl := &connListener{ch: make(chan net.Conn, 256), addr: ln.Addr()}
 	// Sessions that extra connections may attach to, for multipath.
 	bonds := cdt.NewBondRegistry()
+	// Names borrowed for active-probe resistance.
+	realityNames := realityList(*reality)
+	log.Printf("cdt: reality relay names: %d", len(realityNames))
 	go srv.Serve(cl)
 
 	log.Printf("cdt: dual-face listening on %s mask=%s fallback=%s", *listen, *mask, *fallback)
@@ -347,7 +351,7 @@ func main() {
 			}
 			go func(c net.Conn, ip string) {
 				defer lim.release(ip)
-				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos, *serveCamo, bonds)
+				route(c, cl.ch, tcfg, sec, *fallback, allow, *passMax, *allowAny, *handshakeMs, sh, *flv, crt, *ownTLS, nextProtos, *serveCamo, bonds, realityNames)
 			}(c, ip)
 		}
 	}
@@ -359,7 +363,7 @@ func main() {
 	serve(ln)
 }
 
-func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string, serveCamo bool, bonds *cdt.BondRegistry) {
+func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet, fb string, allow []string, passMax int64, anySNI bool, hsMs int, sh *cdt.Shaper, flvPath string, crt tls.Certificate, ownTLS bool, nextProtos []string, serveCamo bool, bonds *cdt.BondRegistry, reality []string) {
 	c.SetReadDeadline(time.Now().Add(time.Duration(hsMs) * time.Millisecond))
 	head, err := cdt.ReadHello(c)
 	if err != nil {
@@ -378,6 +382,16 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet,
 		log.Printf("cdt: debug auth sni=%q sid_len=%d err=%v authed=%v", sni, len(sid), perr, authed)
 	}
 	if !authed {
+		// Borrowed names are relayed to the real site even when the camouflage
+		// page is enabled. A prober then sees the genuine certificate and pages
+		// of that company, which is the whole point of borrowing the name.
+		if isRealityName(reality, sni) {
+			if os.Getenv("CDT_DEBUG_SID") != "" {
+				log.Printf("cdt: reality relay sni=%q", sni)
+			}
+			passthrough(c, head, sni, "", reality, passMax, false)
+			return
+		}
 		if serveCamo {
 			// Terminate TLS with this host's own certificate and hand the
 			// decrypted stream to the local HTTP handler, which serves the

@@ -437,6 +437,7 @@ func readFrameFrom(c Conn, enc *codec) (frame, error) {
 	if err != nil {
 		return frame{}, err
 	}
+	pipeAdd(&pipeFrame, len(plain))
 	return decodeFrame(plain)
 }
 
@@ -701,6 +702,7 @@ func (st *Stream) Read(p []byte) (int, error) {
 		return 0, io.EOF
 	}
 	n, _ := st.buf.Read(p)
+	pipeAdd(&pipeStream, n)
 	st.used += int32(n)
 	credit := int32(0)
 	if st.used >= creditStep {

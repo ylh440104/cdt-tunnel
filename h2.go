@@ -203,6 +203,7 @@ func (h *h2Conn) Read(p []byte) (int, error) {
 	}
 	n := copy(p, h.rbuf)
 	h.rbuf = h.rbuf[n:]
+	pipeAdd(&pipeTransport, n)
 	return n, nil
 }
 
