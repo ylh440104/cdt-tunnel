@@ -469,7 +469,7 @@ cdt_srv ... -reality "www.example.org,dl.example.com"
 ```bash
 cdt_cli -server 5.180.98.79:443 -quic-server 5.180.98.79:8446 \
         -sni www.apple.com -transport quic \
-        -secret-file sec.txt -pin <sslip.io 证书的 sha256 指纹>
+        -secret-file sec.txt -pin 17ce8c951212874a20cd846f09d1681d7f933ba17d7cc77eb6629bf7c808969a
 # 实测 1.79–1.86 MB/s，20 MB 以上完整传输
 ```
 
