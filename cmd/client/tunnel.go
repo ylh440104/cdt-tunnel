@@ -32,7 +32,11 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	if cfg.dialJitter > 0 {
 		time.Sleep(time.Duration(mrand.IntN(cfg.dialJitter)) * time.Millisecond)
 	}
-	if cfg.transport == "udp2" {
+	trans := cfg.transport
+	if trans == "auto" {
+		trans = t.resolveTransport(server)
+	}
+	if trans == "udp2" {
 		mbps := 50.0
 		_ = cfg.rate
 		c, uerr := cdt.DialUDP2(server, cfg.secret, mbps, 0)
@@ -51,7 +55,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		}
 		return sess, nil
 	}
-	if cfg.transport == "quic" {
+	if trans == "quic" {
 		host := server
 		if h, _, e := net.SplitHostPort(server); e == nil {
 			host = h
@@ -166,10 +170,10 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 	}
 	raw.SetDeadline(time.Time{})
 	var tr cdt.Conn
-	if cfg.transport == "flv" || cfg.transport == "h2" {
+	if trans == "flv" || trans == "h2" {
 		target := cfg.flvPath + "?token=" + url.QueryEscape(cdt.MakeTokenSet(cfg.secretSet))
 		var c cdt.Conn
-		if cfg.transport == "h2" {
+		if trans == "h2" {
 			c, err = cdt.DialH2(uc, sni, target)
 		} else {
 			c, err = cdt.DialFLV(uc, sni, target)

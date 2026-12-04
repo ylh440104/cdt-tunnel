@@ -2,6 +2,7 @@ package main
 
 import (
 	"errors"
+	"log"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,10 +33,35 @@ type tunnel struct {
 	hp        map[string]*health
 	socksUser string
 	socksPass string
+	probeOnce sync.Once
+	udp2OK    bool
 }
 
 func newTunnel(cfg config) *tunnel {
 	return &tunnel{cfg: cfg, tlsCache: newScopedSessionCache(), hp: make(map[string]*health), socksUser: cfg.socksUser, socksPass: cfg.socksPass}
+}
+
+// resolveTransport picks a working transport for auto mode. Mobile carriers and
+// many public networks drop outbound UDP to non-standard ports, so a client that
+// always tries UDP fails on every dial in those environments. Probing once and
+// remembering the answer keeps the fallback cheap and stable.
+func (t *tunnel) resolveTransport(server string) string {
+	if len(t.cfg.eps) == 0 {
+		return "h2"
+	}
+	t.probeOnce.Do(func() {
+		err := cdt.ProbeUDP2(server, t.cfg.secret, 3*time.Second)
+		t.udp2OK = err == nil
+		if err != nil {
+			log.Printf("cdt: udp2 probe failed (%v), falling back to h2", err)
+			return
+		}
+		log.Printf("cdt: udp2 probe ok, using udp2")
+	})
+	if t.udp2OK {
+		return "udp2"
+	}
+	return "h2"
 }
 
 func (t *tunnel) pickSNI() string {

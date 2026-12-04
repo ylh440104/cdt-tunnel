@@ -39,7 +39,7 @@ func main() {
 	diagJSON := flag.Bool("diagnose-json", false, "print the diagnosis as JSON")
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
 	path := flag.String("path", "", "")
-	transport := flag.String("transport", "flv", "")
+	transport := flag.String("transport", "auto", "")
 	flvPath := flag.String("flv-path", "", "")
 	secret := flag.String("secret", "", "")
 	secretFile := flag.String("secret-file", "", "")
