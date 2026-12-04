@@ -336,6 +336,7 @@ func main() {
 			if tc, ok := c.(*net.TCPConn); ok {
 				tc.SetReadBuffer(1 << 20)
 				tc.SetWriteBuffer(4 << 20)
+				setCongestion(tc, "brutal")
 			}
 			ip := remoteIP(c)
 			if !lim.acquire(ip) {
