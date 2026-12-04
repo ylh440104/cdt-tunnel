@@ -33,13 +33,11 @@ func (t *tunnel) establish(server, trans string) (cdt.Conn, error) {
 	if err != nil {
 		return nil, err
 	}
-	// A larger receive buffer raises the advertised window, which is what lets
-	// BBR fill a long fat path. Without it the kernel window caps throughput
-	// below what the link could carry.
-	if tc, ok := raw.(*net.TCPConn); ok {
-		tc.SetReadBuffer(4 << 20)
-		tc.SetWriteBuffer(1 << 20)
-	}
+	// Deliberately no SetReadBuffer/SetWriteBuffer here. Calling setsockopt for
+	// SO_RCVBUF disables the kernel's receive-buffer autotuning for this socket and
+	// pins the window at 2x net.core.rmem_max (208 KB on a default host), which
+	// caps a long fat path far below what tcp_rmem would allow. Letting the kernel
+	// size it is what actually fills the link.
 	host := server
 	if h, _, err := net.SplitHostPort(server); err == nil {
 		host = h
