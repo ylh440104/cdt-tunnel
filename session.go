@@ -54,6 +54,8 @@ type Session struct {
 	pathIdx uint
 	// token identifies the session when additional connections attach to it.
 	token [8]byte
+	// sendCh decouples writers from the read loop; see send and writeLoop.
+	sendCh chan outFrame
 }
 
 func (s *Session) addPath(conn Conn, enc *codec) {
@@ -101,6 +103,7 @@ func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, e
 	}
 	s := newSessionCore(c, enc, sh)
 	s.paths = []*sessionPath{{conn: c, enc: enc}}
+	go s.writeLoop()
 	go s.readPath(s.paths[0])
 	return s, nil
 }
@@ -115,7 +118,7 @@ func NewSessionMulti(c Conn, sh *Shaper, set *SecretSet) (*Session, error) {
 		return nil, err
 	}
 	tok := s.token
-	if _, err := c.Write(sh.Wrap(s.enc.seal(encodeFrame(frame{typ: tHello, pay: tok[:]})))); err != nil {
+	if err := s.send(frame{typ: tHello, pay: tok[:]}); err != nil {
 		c.Close()
 		return nil, err
 	}
@@ -132,6 +135,7 @@ func newSessionCore(c Conn, enc *codec, sh *Shaper) *Session {
 		nextID:   1,
 		acceptCh: make(chan *Stream, 64),
 		closed:   make(chan struct{}),
+		sendCh:   make(chan outFrame, 1024),
 	}
 	if _, err := rand.Read(s.token[:]); err != nil {
 		c.Close()
@@ -232,6 +236,7 @@ func NewSessionBonded(c Conn, sh *Shaper, set *SecretSet, reg *BondRegistry) (*S
 		<-s.closed
 		reg.del(s.token)
 	}()
+	go s.writeLoop()
 	s.handle(f)
 	go s.readPath(first)
 	return s, nil
@@ -291,6 +296,13 @@ func (s *Session) Close() {
 	s.shutdown(io.EOF)
 }
 
+// outFrame is one sealed frame waiting to be written, together with the path it
+// will leave on.
+type outFrame struct {
+	b []byte
+	p *sessionPath
+}
+
 func (s *Session) send(f frame) error {
 	select {
 	case <-s.closed:
@@ -302,17 +314,40 @@ func (s *Session) send(f frame) error {
 	if s.tr != nil {
 		s.tr.add(int(f.typ), len(b))
 	}
-	s.sha.Wait(len(b))
-	_, err := p.conn.Write(b)
-	if err == nil && s.budget > 0 {
-		s.mu.Lock()
-		s.bytes += int64(len(b))
-		if s.bytes >= s.budget {
-			s.retired = true
-		}
-		s.mu.Unlock()
+	// Queue instead of writing inline. A transport may block on its own flow
+	// control (HTTP/2 send window), and writing from the read loop would stall
+	// the very path that returns that credit, deadlocking the session.
+	select {
+	case s.sendCh <- outFrame{b: b, p: p}:
+		return nil
+	case <-s.closed:
+		return io.ErrClosedPipe
 	}
-	return err
+}
+
+// writeLoop drains the send queue. Pacing happens here rather than in the
+// caller, so shaping delays never block a reader.
+func (s *Session) writeLoop() {
+	for {
+		select {
+		case <-s.closed:
+			return
+		case o := <-s.sendCh:
+			s.sha.Wait(len(o.b))
+			if _, err := o.p.conn.Write(o.b); err != nil {
+				s.shutdown(err)
+				return
+			}
+			if s.budget > 0 {
+				s.mu.Lock()
+				s.bytes += int64(len(o.b))
+				if s.bytes >= s.budget {
+					s.retired = true
+				}
+				s.mu.Unlock()
+			}
+		}
+	}
 }
 
 func (s *Session) SetBudget(n int64) {
