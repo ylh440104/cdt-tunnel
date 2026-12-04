@@ -23,16 +23,22 @@ CDT 不要求项目作者提供域名、账号、节点或中继服务。基础�
 
 ## 传输选择
 
-客户端 `-transport` 默认 `auto`：先向服务端发一个 STUN 形状的探测包，收到应答就用 `udp2`，收不到就回退 `h2`。探测只做一次并缓存结果，每个进程只付一次往返。
+客户端 `-transport` 默认 `auto`：按 quic → udp2 → h2 的顺序逐个探测，用第一个能连上的。探测只做一次并缓存结果，每个进程只付一次往返。
 
 | 客户端 `-transport` | 底层承载 | 服务端配置 | 适用场景 |
 | --- | --- | --- | --- |
-| `auto`（默认） | 探测后选 `udp2` 或 `h2` | `-listen` + `-h2`，另加 `-udp2` | 不确定网络是否放行 UDP 时用这个 |
-| `h2` | TLS + HTTP/2 数据流 | `-listen` + `-h2` | 通用基线，可叠加 ECH |
+| `auto`（默认） | 探测后选 `quic` / `udp2` / `h2` | `-listen` + `-h2`，可选 `-quic` 与 `-udp2` | 不确定网络状况时用这个 |
+| `quic` | QUIC + 固定速率 Brutal | `-quic` | **最快**，单连接即可跑满链路 |
+| `h2` | TLS + HTTP/2 数据流 | `-listen` + `-h2` | TCP 基线，可叠加 ECH |
 | `flv` | TLS + HTTP/1.1 chunked 长连接 | `-listen` | 需要 HTTP/1.1 外观时使用 |
 | `ws` | TLS + WebSocket | `-listen` | 通用长连接承载 |
-| `quic` | QUIC + 自定义应用层 | `-quic` | 需固定速率控制器，弱网依赖 Brutal |
 | `udp2` | 自定义可靠 UDP + CDT 会话层 | `-udp2` | 外观为 WebRTC（STUN 握手 + RTP 媒体） |
+
+`auto` 要优先用 quic 时需要告诉它 QUIC 地址，因为 QUIC 通常监听在与 TCP 不同的端口：
+
+```bash
+cdt_cli -server 5.180.98.79:443 -quic-server 5.180.98.79:8446 -transport auto ...
+```
 
 服务端的 `-listen` 是 TCP，`-udp2` 是 UDP，两者可以绑同一个端口号，互不冲突。常见的部署形态是 TCP 443 与 UDP 443 同时监听：支持 UDP 的网络走 `udp2`，不支持的回退 `h2`。
 
