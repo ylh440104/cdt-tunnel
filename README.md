@@ -43,6 +43,41 @@ cdt_srv -listen 0.0.0.0:443 -udp2 0.0.0.0:443 \
         -sni-allow 5-180-98-79.sslip.io -h2 -serve-camo
 ```
 
+### 端口跳跃
+
+`udp2` 支持每个包换目的端口。服务端在端口段内监听并共享一张连接表，客户端发每个包时从端口池里随机取一个目的端口：
+
+```bash
+# 服务端：443 为主端口，8445-8454 作为跳跃池
+cdt_srv -listen 0.0.0.0:443 -udp2 0.0.0.0:443 -udp2-hop 8445-8454 \
+        -cert le.pem -key le.key -secret-file sec.txt -h2
+
+# 客户端：每包在 8445-8454 之间跳
+cdt_cli -server 5.180.98.79:443 -port-hop 8445-8454 -transport udp2 \
+        -sni 5-180-98-79.sslip.io -secret-file sec.txt -pin 17CE8C95...
+```
+
+三个前提：
+
+1. 服务端防火墙与云安全组要放行整个端口段，只放行主端口时，跳到其他端口的包会被丢弃。
+2. 客户端 `-port-hop` 对 TCP 承载的含义是「每个连接换一次端口」，对 `udp2` 是「每个包换一次端口」，两者行为不同。
+3. 每包换端口会引入额外乱序：不同端口可能走不同队列或不同路径，接收端要等更久才能补齐顺序，弱网下吞吐可能低于固定端口。这是拿吞吐换抗封锁的取舍，需要按实际网络选择是否开启。
+
+### 弱网下的 TCP 承载
+
+`h2` 的吞吐最终受 TCP 拥塞控制支配，应用层改不了丢包时的降窗行为。服务端启用 BBR 可以显著改善，因为它不把丢包当作拥塞信号：
+
+```bash
+modprobe tcp_bbr
+sysctl -w net.ipv4.tcp_congestion_control=bbr
+sysctl -w net.core.default_qdisc=fq
+# 持久化
+echo tcp_bbr > /etc/modules-load.d/bbr.conf
+printf 'net.ipv4.tcp_congestion_control=bbr\nnet.core.default_qdisc=fq\n' >> /etc/sysctl.conf
+```
+
+客户端与服务端都会把 TCP 收发缓冲调大（客户端 4 MB 接收、服务端 4 MB 发送），接收窗口越大，BBR 越能填满长肥链路。这些调整只影响内核与 socket，不改变任何协议外观。
+
 ### 网络环境决定可用传输
 
 `udp2` 与 `quic` 都要求**双向 UDP 可达**。实测中这一点比协议本身更容易成为阻塞点：
