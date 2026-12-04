@@ -100,16 +100,24 @@ func NewSessionSet(c Conn, sh *Shaper, set *SecretSet, client bool) (*Session, e
 	}
 	s := newSessionCore(c, enc, sh)
 	s.paths = []*sessionPath{{conn: c, enc: enc}}
-	if client {
-		// Announce the session token so additional connections can attach to
-		// it. Servers that do not understand tHello simply ignore it.
-		tok := s.token
-		if _, err := c.Write(sh.Wrap(enc.seal(encodeFrame(frame{typ: tHello, pay: tok[:]})))); err != nil {
-			c.Close()
-			return nil, err
-		}
-	}
 	go s.readPath(s.paths[0])
+	return s, nil
+}
+
+// NewSessionMulti is NewSessionSet for a client that intends to attach more
+// connections to this session. It announces the session token as the first
+// frame, which is what lets the server match later attachments. Callers that do
+// not need multipath keep using NewSessionSet, whose wire format does not change.
+func NewSessionMulti(c Conn, sh *Shaper, set *SecretSet) (*Session, error) {
+	s, err := NewSessionSet(c, sh, set, true)
+	if err != nil {
+		return nil, err
+	}
+	tok := s.token
+	if _, err := c.Write(sh.Wrap(s.enc.seal(encodeFrame(frame{typ: tHello, pay: tok[:]})))); err != nil {
+		c.Close()
+		return nil, err
+	}
 	return s, nil
 }
 

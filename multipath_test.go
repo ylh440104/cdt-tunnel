@@ -90,7 +90,7 @@ func TestSessionMultipathRoundTrip(t *testing.T) {
 		}
 		return testConn{c}
 	}
-	cli, err := NewSessionSet(dial(), sh, set, true)
+	cli, err := NewSessionMulti(dial(), sh, set)
 	if err != nil {
 		t.Fatal(err)
 	}
