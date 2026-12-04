@@ -70,8 +70,14 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		return sess, nil
 	}
 	if trans == "quic" {
-		host := server
-		if h, _, e := net.SplitHostPort(server); e == nil {
+		// QUIC may listen on its own address; the TCP endpoint is used for the
+		// TLS-based transports, so auto mode needs this override.
+		qaddr := server
+		if cfg.quicServer != "" {
+			qaddr = cfg.quicServer
+		}
+		host := qaddr
+		if h, _, e := net.SplitHostPort(qaddr); e == nil {
 			host = h
 		}
 		qsni := cfg.sni
@@ -80,7 +86,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		} else if qsni == "" {
 			qsni = host
 		}
-		c, qerr := cdt.DialQUIC(server, qsni, cdt.ALPNH3, loadPin(cfg.pin, cfg.tofu).verify)
+		c, qerr := cdt.DialQUIC(qaddr, qsni, cdt.ALPNH3, loadPin(cfg.pin, cfg.tofu).verify)
 		if qerr != nil {
 			return nil, qerr
 		}

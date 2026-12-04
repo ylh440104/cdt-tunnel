@@ -34,34 +34,44 @@ type tunnel struct {
 	socksUser string
 	socksPass string
 	probeOnce sync.Once
-	udp2OK    bool
+	pick      string
 }
 
 func newTunnel(cfg config) *tunnel {
 	return &tunnel{cfg: cfg, tlsCache: newScopedSessionCache(), hp: make(map[string]*health), socksUser: cfg.socksUser, socksPass: cfg.socksPass}
 }
 
-// resolveTransport picks a working transport for auto mode. Mobile carriers and
-// many public networks drop outbound UDP to non-standard ports, so a client that
-// always tries UDP fails on every dial in those environments. Probing once and
-// remembering the answer keeps the fallback cheap and stable.
+// resolveTransport picks a working transport for auto mode. Preferred order is
+// quic (fixed-rate Brutal controller, fastest on lossy mobile links), then udp2
+// (WebRTC shaped), then h2. Each candidate is probed once and the answer is
+// cached, so a client that runs for hours pays for this only once.
 func (t *tunnel) resolveTransport(server string) string {
 	if len(t.cfg.eps) == 0 {
 		return "h2"
 	}
 	t.probeOnce.Do(func() {
-		err := cdt.ProbeUDP2(server, t.cfg.secret, 3*time.Second)
-		t.udp2OK = err == nil
-		if err != nil {
-			log.Printf("cdt: udp2 probe failed (%v), falling back to h2", err)
-			return
+		if t.cfg.quicServer != "" {
+			if err := cdt.ProbeQUIC(t.cfg.quicServer, t.cfg.sni, 4*time.Second, loadPin(t.cfg.pin, t.cfg.tofu).verify); err == nil {
+				t.pick = "quic"
+				log.Printf("cdt: quic probe ok, using quic")
+				return
+			} else {
+				log.Printf("cdt: quic probe failed (%v)", err)
+			}
 		}
-		log.Printf("cdt: udp2 probe ok, using udp2")
+		if err := cdt.ProbeUDP2(server, t.cfg.secret, 3*time.Second); err == nil {
+			t.pick = "udp2"
+			log.Printf("cdt: udp2 probe ok, using udp2")
+			return
+		} else {
+			log.Printf("cdt: udp2 probe failed (%v), falling back to h2", err)
+		}
+		t.pick = "h2"
 	})
-	if t.udp2OK {
-		return "udp2"
+	if t.pick == "" {
+		return "h2"
 	}
-	return "h2"
+	return t.pick
 }
 
 func (t *tunnel) pickSNI() string {

@@ -40,6 +40,7 @@ func main() {
 	sniList := flag.Bool("sni-list", false, "discover and print validated candidates without starting a tunnel")
 	path := flag.String("path", "", "")
 	transport := flag.String("transport", "auto", "")
+	quicServer := flag.String("quic-server", "", "QUIC endpoint used by auto mode, e.g. host:8446")
 	flvPath := flag.String("flv-path", "", "")
 	secret := flag.String("secret", "", "")
 	secretFile := flag.String("secret-file", "", "")
@@ -216,6 +217,7 @@ func main() {
 		sniPool:    splitList(*sniPool),
 		path:       *path,
 		transport:  *transport,
+		quicServer: *quicServer,
 		flvPath:    *flvPath,
 		secret:     *secret,
 		pin:        *pin,

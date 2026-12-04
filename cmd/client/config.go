@@ -13,6 +13,7 @@ type config struct {
 	sniPool    []string
 	path       string
 	transport  string
+	quicServer string
 	flvPath    string
 	secret     string
 	pin        string

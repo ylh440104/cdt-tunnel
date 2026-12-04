@@ -38,6 +38,40 @@ func (q *quicConn) Ping() error {
 	return nil
 }
 
+// ProbeQUIC reports whether a QUIC handshake with the server completes within
+// the timeout. It opens one connection, verifies the certificate through the
+// pin hook, then closes it, so auto mode can rank transports by what actually
+// works on this network instead of guessing.
+func ProbeQUIC(addr, sni string, timeout time.Duration, pin func([][]byte, [][]*x509.Certificate) error) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+
+	cfg := &tls.Config{
+		ServerName:            sni,
+		MinVersion:            tls.VersionTLS13,
+		NextProtos:            []string{ALPNH3},
+		InsecureSkipVerify:    true,
+		VerifyPeerCertificate: pin,
+	}
+	uaddr, err := net.ResolveUDPAddr("udp", addr)
+	if err != nil {
+		return err
+	}
+	uc, err := quicUDPConn(nil)
+	if err != nil {
+		return err
+	}
+	defer uc.Close()
+	tr := &quic.Transport{Conn: uc}
+	defer tr.Close()
+	conn, err := tr.Dial(ctx, uaddr, cfg, quicConfig())
+	if err != nil {
+		return err
+	}
+	conn.CloseWithError(0, "probe")
+	return nil
+}
+
 func quicConfig() *quic.Config {
 	return &quic.Config{
 		MaxIdleTimeout:                 5 * time.Minute,
