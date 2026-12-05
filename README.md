@@ -1,5 +1,9 @@
 # CDT
 
+<p align="center">
+  <img src="assets/cdt-mark.svg" alt="CDT logo" width="168">
+</p>
+
 CDT 是一套自部署的加密隧道系统。你在自己的 Linux 主机运行服务端，在设备上运行客户端；客户端开放本地 SOCKS5 入口，也可以通过 TUN 或 TCP REDIRECT 接入更多应用。所有代理目标都经由你配置的出口节点访问。
 
 项目把传输、会话、安全验证和流量管理拆成独立层：TCP、QUIC、SCTP 或自研 UDP 负责承载；CDT 会话层负责认证加密、多路复用和流控；客户端负责端点管理、本地代理与系统接入。可以按部署环境选用单一承载，也可以同时开启多个入口。
@@ -476,6 +480,8 @@ go build -trimpath -o cdt-tun ./cmd/cdt-tun
 ```text
 .
 ├── .github/workflows/ 构建、测试与产物上传
+├── assets/             CDT 标识与界面资源
+│   └── cdt-mark.svg    CDT 图形标识
 ├── core/               CDT 核心库：传输、会话、加密、流控与协议实现
 ├── cmd/
 │   ├── client/         SOCKS5 客户端、端点池与代理入口
