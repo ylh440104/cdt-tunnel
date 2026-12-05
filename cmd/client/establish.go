@@ -2,7 +2,7 @@ package main
 
 import (
 	"encoding/base64"
-	"fmt"
+	"errors"
 	"net"
 	"net/url"
 	"time"
@@ -81,7 +81,17 @@ func (t *tunnel) establish(server, trans string) (cdt.Conn, error) {
 		list, derr := base64.StdEncoding.DecodeString(cfg.echConfig)
 		if derr != nil {
 			raw.Close()
-			return nil, fmt.Errorf("cdt: bad -ech-config: %w", derr)
+			return nil, errors.New("cdt: invalid ECH configuration")
+		}
+		config, derr := cdt.ECHConfigFromList(list)
+		if derr != nil {
+			raw.Close()
+			return nil, errors.New("cdt: invalid ECH configuration")
+		}
+		outer, _, _, derr := cdt.ParseECHConfig(config)
+		if derr != nil || outer == "" {
+			raw.Close()
+			return nil, errors.New("cdt: invalid ECH configuration")
 		}
 		ucfg.EncryptedClientHelloConfigList = list
 	}
@@ -89,6 +99,18 @@ func (t *tunnel) establish(server, trans string) (cdt.Conn, error) {
 	if err := uc.ApplyPreset(&spec); err != nil {
 		raw.Close()
 		return nil, err
+	}
+	if len(ucfg.EncryptedClientHelloConfigList) > 0 {
+		foundECH := false
+		for _, ext := range uc.Extensions {
+			if _, ok := ext.(utls.EncryptedClientHelloExtension); ok {
+				foundECH = true
+				break
+			}
+		}
+		if !foundECH {
+			uc.Extensions = append(uc.Extensions, utls.BoringGREASEECH())
+		}
 	}
 	if err := uc.BuildHandshakeState(); err != nil {
 		raw.Close()
@@ -111,6 +133,10 @@ func (t *tunnel) establish(server, trans string) (cdt.Conn, error) {
 	if err := uc.Handshake(); err != nil {
 		raw.Close()
 		return nil, err
+	}
+	if len(ucfg.EncryptedClientHelloConfigList) > 0 && !uc.ConnectionState().ECHAccepted {
+		raw.Close()
+		return nil, errors.New("cdt: ECH was configured but the server did not confirm it")
 	}
 	raw.SetDeadline(time.Time{})
 	if trans == "flv" || trans == "h2" {

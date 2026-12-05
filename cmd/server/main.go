@@ -4,7 +4,6 @@ import (
 	"bufio"
 
 	"crypto/tls"
-	"encoding/base64"
 	"flag"
 	"fmt"
 	"golang.org/x/net/http2"
@@ -142,9 +141,9 @@ func main() {
 		tcfg.EncryptedClientHelloKeys = []tls.EncryptedClientHelloKey{
 			{Config: key.Config, PrivateKey: key.PrivateKey},
 		}
-		log.Printf("cdt: ech enabled, outer name %q", key.PublicName)
-		log.Printf("cdt: client -ech-config %s", base64.StdEncoding.EncodeToString(key.List))
+		log.Printf("cdt: ech enabled")
 	}
+
 	secKeys := [][]byte{[]byte(*secret)}
 	for _, f := range strings.Split(*secretOldFile, ",") {
 		f = strings.TrimSpace(f)
@@ -431,24 +430,19 @@ func route(c net.Conn, ch chan<- net.Conn, tcfg *tls.Config, sec *cdt.SecretSet,
 		return
 	}
 	sni, sid, _, perr := cdt.ParseClientHello(head)
-	if os.Getenv("CDT_DEBUG_SNI") != "" {
-		log.Printf("cdt: debug hello sni=%q", sni)
-	}
+	// Authentication failures are normal for unauthenticated probes. Never log
+	// the supplied SNI, SID, or validation error here.
 	authed := perr == nil && cdt.CheckAndMarkSIDSet(sec, sni, sid, remoteIP(c))
 	if frontedMode {
 		authed = true
 	}
-	if os.Getenv("CDT_DEBUG_SID") != "" {
-		log.Printf("cdt: debug auth sni=%q sid_len=%d err=%v authed=%v", sni, len(sid), perr, authed)
-	}
+	// Authentication state is intentionally not logged: it depends on private
+	// session material and is not useful to unauthenticated observers.
 	if !authed {
 		// Borrowed names are relayed to the real site even when the camouflage
 		// page is enabled. A prober then sees the genuine certificate and pages
 		// of that company, which is the whole point of borrowing the name.
 		if isRealityName(reality, sni) {
-			if os.Getenv("CDT_DEBUG_SID") != "" {
-				log.Printf("cdt: reality relay sni=%q", sni)
-			}
 			passthrough(c, head, sni, "", reality, passMax, false)
 			return
 		}

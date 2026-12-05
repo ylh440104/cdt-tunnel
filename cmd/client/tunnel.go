@@ -130,7 +130,7 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 			}
 			for _, extra := range conns[1:] {
 				if aerr := sess.AddPath(extra, cfg.secretSet, true); aerr != nil {
-					log.Printf("cdt: quic lane attach failed: %v", aerr)
+					log.Printf("cdt: QUIC lane attach failed")
 				}
 			}
 			if cfg.budget > 0 {
@@ -182,14 +182,15 @@ func (t *tunnel) dial(server string) (*cdt.Session, error) {
 		// Bond extra carriers to this session. Frames then rotate across all of
 		// them, so one lossy connection no longer caps the whole stream.
 		for i := 1; i < cfg.multipath; i++ {
+			idx := i + 1
 			go func() {
 				c2, eerr := t.establish(server, trans)
 				if eerr != nil {
-					log.Printf("cdt: multipath carrier failed: %v", eerr)
+					log.Printf("cdt: multipath carrier %d failed", idx)
 					return
 				}
 				if aerr := sess.AddPath(c2, cfg.secretSet, true); aerr != nil {
-					log.Printf("cdt: multipath attach failed: %v", aerr)
+					log.Printf("cdt: multipath carrier %d attach failed", idx)
 				}
 			}()
 		}

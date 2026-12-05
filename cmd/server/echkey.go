@@ -31,7 +31,7 @@ func loadOrCreateECHKey(path, publicName string) (*cdt.ECHKey, error) {
 			priv, err3 := base64.StdEncoding.DecodeString(f.PrivateKey)
 			if err1 == nil && err2 == nil && err3 == nil {
 				if _, _, _, perr := cdt.ParseECHConfig(cfg); perr == nil {
-					log.Printf("cdt: ech key loaded from %s", path)
+					log.Printf("cdt: ECH key loaded")
 					return &cdt.ECHKey{Config: cfg, List: list, PrivateKey: priv, PublicName: publicName}, nil
 				}
 			}
@@ -55,6 +55,6 @@ func loadOrCreateECHKey(path, publicName string) (*cdt.ECHKey, error) {
 	if err := os.WriteFile(path, b, 0o600); err != nil {
 		return nil, fmt.Errorf("write ech key: %w", err)
 	}
-	log.Printf("cdt: ech key written to %s", path)
+	log.Printf("cdt: ECH key written")
 	return key, nil
 }

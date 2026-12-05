@@ -208,7 +208,8 @@ func main() {
 		} else {
 			*sni = cdt.PickSNI(*secret, probeALPN, result.Domains)
 		}
-		log.Printf("cdt: SNI candidates=%d local=%d seed=%d online=%t verified=%d cached=%t selected=%s", result.Candidates, result.LocalUsed, result.SeedUsed, result.OnlineUsed, len(result.Domains), result.FromCache, *sni)
+		log.Printf("cdt: SNI candidates=%d local=%d seed=%d online=%t verified=%d cached=%t",
+			result.Candidates, result.LocalUsed, result.SeedUsed, result.OnlineUsed, len(result.Domains), result.FromCache)
 		if result.LocalUsed == 0 {
 			log.Println("cdt: no hostname resolves to this server; SNI and destination IP will not match")
 			log.Println("cdt: point a domain at this server and use its certificate to remove that mismatch")
