@@ -292,7 +292,7 @@ ECH 依赖服务端证书、客户端实现、传输协商与网络路径共同�
 ./cdt_cli -server 203.0.113.10:443 -sni discover -transport h2 ...
 ```
 
-SNI 候选来源、缓存和验证参数详见 [SNI_DISCOVERY.md](SNI_DISCOVERY.md)。发现操作独立于隧道服务端配置。
+SNI 候选来源、缓存和验证参数详见 [在线 SNI 候选发现](docs/SNI_DISCOVERY.md)。发现操作独立于隧道服务端配置。
 
 ## 客户端参数
 
@@ -475,27 +475,28 @@ go build -trimpath -o cdt-tun ./cmd/cdt-tun
 
 ```text
 .
+├── .github/workflows/ 构建、测试与产物上传
 ├── cmd/
-│   ├── client/       SOCKS5 客户端、端点池与代理入口
-│   ├── server/       TCP/TLS 入口、会话处理及传输监听
-│   └── redir/        Linux TCP REDIRECT 程序
-├── tun/              独立 TUN 模块
-├── diag/             诊断工具与协议检查
-├── internal/         内部共享组件
-├── kernel/           可选内核网络模块
-├── vendor/           固定依赖与 quic-go 本地修改
-├── session.go        会话、多路复用、流控与多路径
-├── crypto.go         密钥交换与 AEAD
-├── frame.go          帧、分片、填充与整形
-├── h2.go             HTTP/2 承载
-├── flv.go            HTTP chunked 承载
-├── ws.go             WebSocket 承载
-├── quic.go           QUIC 承载与多流
-├── sctp*.go          Linux SCTP 适配
-├── udp2.go           自研可靠 UDP
-├── sni_discover.go   在线候选发现
-├── SNI_DISCOVERY.md  候选发现详解
-└── .github/workflows 构建、测试与 artifact
+│   ├── client/         SOCKS5 客户端、端点池与代理入口
+│   ├── server/         TCP/TLS 入口、会话处理及传输监听
+│   └── redir/          Linux TCP REDIRECT 程序
+├── docs/               项目文档
+│   └── SNI_DISCOVERY.md 在线候选发现详解
+├── diag/               诊断工具与协议检查
+├── internal/           内部共享组件
+├── kernel/             可选内核网络模块
+├── route/              路由规则工具
+├── scripts/            辅助脚本
+├── tun/                独立 TUN 模块
+├── vendor/             固定依赖与 quic-go 本地补丁
+├── session.go          会话、多路复用、流控与多路径
+├── crypto.go           密钥交换与 AEAD
+├── frame.go            帧、分片、填充与整形
+├── h2.go               HTTP/2 承载
+├── quic.go             QUIC 承载与多流
+├── sctp*.go            Linux SCTP 适配
+├── udp2.go             自研可靠 UDP
+└── go.mod              主模块依赖
 ```
 
 ## 相关资源
@@ -503,7 +504,7 @@ go build -trimpath -o cdt-tun ./cmd/cdt-tun
 - [GitHub 仓库](https://github.com/ylh440104/cdt-tunnel)
 - [Releases](https://github.com/ylh440104/cdt-tunnel/releases)
 - [Actions 构建记录](https://github.com/ylh440104/cdt-tunnel/actions/workflows/build.yml)
-- [在线 SNI 候选发现](SNI_DISCOVERY.md)
+- [在线 SNI 候选发现](docs/SNI_DISCOVERY.md)
 
 ## 参与开发
 
