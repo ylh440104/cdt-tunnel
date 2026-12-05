@@ -7,7 +7,7 @@ import (
 	"log"
 	"os"
 
-	"cdt"
+	"cdt/core"
 )
 
 type echFile struct {

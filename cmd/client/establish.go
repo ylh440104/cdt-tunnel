@@ -9,7 +9,7 @@ import (
 
 	utls "github.com/refraction-networking/utls"
 
-	"cdt"
+	"cdt/core"
 )
 
 // establish builds one carrier connection: a TCP socket with sized buffers, an

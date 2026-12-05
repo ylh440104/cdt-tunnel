@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 type splitAddr string

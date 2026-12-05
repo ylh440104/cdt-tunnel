@@ -12,7 +12,7 @@ import (
 	"testing"
 	"time"
 
-	"cdt"
+	"cdt/core"
 	utls "github.com/refraction-networking/utls"
 )
 

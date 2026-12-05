@@ -18,7 +18,7 @@ import (
 	"syscall"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 var lim *ipLimiter

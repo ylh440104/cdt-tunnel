@@ -476,6 +476,7 @@ go build -trimpath -o cdt-tun ./cmd/cdt-tun
 ```text
 .
 ├── .github/workflows/ 构建、测试与产物上传
+├── core/               CDT 核心库：传输、会话、加密、流控与协议实现
 ├── cmd/
 │   ├── client/         SOCKS5 客户端、端点池与代理入口
 │   ├── server/         TCP/TLS 入口、会话处理及传输监听

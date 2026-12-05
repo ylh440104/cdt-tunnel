@@ -9,7 +9,7 @@ import (
 	"net"
 	"strconv"
 
-	"cdt"
+	"cdt/core"
 )
 
 type readConn struct {

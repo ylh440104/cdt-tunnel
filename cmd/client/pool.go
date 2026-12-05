@@ -8,7 +8,7 @@ import (
 	"sync"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 type health struct {

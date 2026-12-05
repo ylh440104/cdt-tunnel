@@ -3,7 +3,7 @@ package main
 import (
 	"strings"
 
-	"cdt"
+	"cdt/core"
 )
 
 // realityNames are the hostnames whose TLS traffic is relayed to the real site

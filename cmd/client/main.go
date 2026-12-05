@@ -11,7 +11,7 @@ import (
 	"strings"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 func main() {

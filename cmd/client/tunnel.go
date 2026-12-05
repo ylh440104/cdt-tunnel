@@ -14,7 +14,7 @@ import (
 	"sync"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 func (t *tunnel) dial(server string) (*cdt.Session, error) {

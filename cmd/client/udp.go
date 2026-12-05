@@ -7,7 +7,7 @@ import (
 	"strconv"
 	"sync"
 
-	"cdt"
+	"cdt/core"
 )
 
 type udpRelay struct {

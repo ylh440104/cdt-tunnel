@@ -4,7 +4,7 @@ import (
 	"strings"
 	"time"
 
-	"cdt"
+	"cdt/core"
 )
 
 type config struct {
