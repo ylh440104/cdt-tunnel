@@ -363,7 +363,10 @@ SNI 候选来源、缓存和验证参数详见 [SNI_DISCOVERY.md](SNI_DISCOVERY.
 - 证书固定：客户端用 `-pin` 验证服务端证书 SHA-256。
 - TOFU：客户端用 `-tofu path` 保存首次观察到的证书指纹。
 - ECH：服务端通过 `-ech-public-name` 设置公开名称，通过 `-ech-key-file` 保持密钥稳定；客户端配置对应的 ECHConfigList。
-- 证书更新后检查 pin 或 TOFU 状态，再启用新证书。
+- 配置 ECH 的客户端在 TLS 握手后检查 `ECHAccepted`；服务器没有接受 ECH 时，客户端拒绝建立隧道，不回退到可暴露 inner SNI 的普通握手。
+- 抓取真实客户端到服务端的 TCP 握手后解析 ClientHello：不配置 ECH 时，外层 SNI 为 `www.qq.com`；配置 ECH 后，外层 SNI 为 `www.jd.com`，内层名称不在该入站 ClientHello 中。
+- 服务器端启用 ECH 并不能替客户端自动加密 SNI；客户端需显式传入 `-ech-config`。
+- ECH 隐藏的是 ClientHello 中的 inner SNI 等字段，不隐藏服务器 IP、连接时间、包长、流量大小和通信关系。
 
 TLS 证书在这里只承担一件事：向**已通过 CDT 认证**的客户端证明端点身份，而这一步由 `-pin` 完成，证书里的 CN 并不参与验证。因此证书名称不必也不应指向本机：
 
