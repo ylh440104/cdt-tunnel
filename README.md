@@ -1,7 +1,7 @@
 # CDT
 
 <p align="center">
-  <img src="assets/cdt-mark.svg" alt="CDT logo" width="168">
+  <img src="assets/cdt-mark.svg" alt="CDT — Encrypted Network Tunnel" width="320">
 </p>
 
 CDT 是一套自部署的加密隧道系统。你在自己的 Linux 主机运行服务端，在设备上运行客户端；客户端开放本地 SOCKS5 入口，也可以通过 TUN 或 TCP REDIRECT 接入更多应用。所有代理目标都经由你配置的出口节点访问。
