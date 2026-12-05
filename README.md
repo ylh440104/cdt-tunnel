@@ -365,6 +365,23 @@ SNI 候选来源、缓存和验证参数详见 [SNI_DISCOVERY.md](SNI_DISCOVERY.
 - ECH：服务端通过 `-ech-public-name` 设置公开名称，通过 `-ech-key-file` 保持密钥稳定；客户端配置对应的 ECHConfigList。
 - 证书更新后检查 pin 或 TOFU 状态，再启用新证书。
 
+TLS 证书在这里只承担一件事：向**已通过 CDT 认证**的客户端证明端点身份，而这一步由 `-pin` 完成，证书里的 CN 并不参与验证。因此证书名称不必也不应指向本机：
+
+- **用自签证书即可**。向 Let's Encrypt 申请会把证书提交到公开的证书透明（CT）日志，永久可查，等于把「这个 IP 在跑 TLS 服务」写进不可删除的公开档案。自签证书不产生任何公开记录。
+- **不要把 IP 编进证书名**。`5-180-98-79.sslip.io` 这类名字把地址直接写进域名，任何拿到证书的人一眼就知道是台无域名的裸主机。
+- **不要把自己的域名放进 `-sni-allow`**。该名单用于未认证透传，而指向本机的名字会让透传连回自己，形成自环。
+
+未认证连接不应得到本机证书：不启用 `-serve-camo`，并让 `-sni-allow` 保持为空，这样陌生探测既拿不到证书，也不会被转发。借用域名的透传由内置名单单独处理。
+
+```bash
+# 自签证书，只给已认证客户端看，不产生 CT 记录
+openssl req -x509 -newkey rsa:2048 -nodes -days 3650 \
+  -keyout edge.key -out edge.pem \
+  -subj '/CN=cdn-edge-01' -addext 'subjectAltName=DNS:cdn-edge-01'
+openssl x509 -in edge.pem -noout -fingerprint -sha256 |
+  cut -d= -f2 | tr -d ':' | tr 'A-F' 'a-f'   # 客户端 -pin 用这个值
+```
+
 ### 密钥轮换
 
 服务端可配置 `-rotate-period` 与 `-rotate-window` 进行自动会话密钥轮换，也可以使用 `-secret-old-file` 接受轮换期间的旧密钥。路径派生基于 master secret，保持跨轮次配置稳定。
